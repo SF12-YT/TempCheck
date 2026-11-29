@@ -926,9 +926,11 @@ async function processTrainingStepLocked(env: Env, locationId: string): Promise<
     let targetSum = Number(state.target_sum || 0);
     let datasetHash = String(state.dataset_hash || "");
     let nextCursor = cursorSec;
+    let consumedRows = 0;
     const inserts: D1PreparedStatement[] = [];
     for (const row of rows) {
       if (inserts.length >= PREPARE_EXAMPLES_PER_STEP) break;
+      consumedRows++;
       const timestampSec = Number(row.timestamp_sec);
       const observation = parsePayload(row.payload_json);
       window.push({timestampSec,observation});
@@ -957,7 +959,9 @@ async function processTrainingStepLocked(env: Env, locationId: string): Promise<
     }
     let nextPhase = phase;
     let weightsJson = state.weights_json == null ? null : String(state.weights_json);
-    if (rows.length < pageLimit) {
+    // The loop may stop at the four-example budget before consuming a short
+    // final page. Only mark preparation complete after every fetched row was read.
+    if (rows.length < pageLimit && consumedRows === rows.length) {
       if (preparedCount < 8) {
         nextPhase = "WAITING_DATA";
       } else {
