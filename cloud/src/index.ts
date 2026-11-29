@@ -166,6 +166,10 @@ async function ensureSchema(env: Env): Promise<void> {
     PRIMARY KEY(location_id,timestamp_sec)
   )`).run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_cloud_observations_time ON cloud_observations(location_id,timestamp_sec)").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_observation_counts (
+    location_id TEXT PRIMARY KEY NOT NULL,
+    observation_count INTEGER NOT NULL DEFAULT 0
+  )`).run();
 
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_verified_forecasts (
     forecast_id INTEGER PRIMARY KEY,
@@ -284,7 +288,29 @@ async function bootstrapState(env: Env, locationId: string): Promise<DbRow | nul
     .bind(locationId).first<DbRow>();
 }
 
+async function getObservationCount(env: Env, locationId: string): Promise<number> {
+  const cached = await env.DB.prepare(
+    "SELECT observation_count FROM cloud_observation_counts WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  if (cached) return Number(cached.observation_count || 0);
+
+  // Seed the counter once for databases created before this optimisation.
+  const result = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  const count = Number(result?.count || 0);
+  await env.DB.prepare(`INSERT OR IGNORE INTO cloud_observation_counts(location_id,observation_count)
+    VALUES(?,?)`).bind(locationId,count).run();
+  const seeded = await env.DB.prepare(
+    "SELECT observation_count FROM cloud_observation_counts WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  return Number(seeded?.observation_count ?? count);
+}
+
 async function insertObservations(env: Env, locationId: string, observations: Observation[]): Promise<number> {
+  if (!observations.length) return 0;
+  // Seed once before any writes so a legacy database's existing rows are included.
+  await getObservationCount(env,locationId);
   let inserted = 0;
   const statements = observations.map(row => env.DB.prepare(
     "INSERT OR IGNORE INTO cloud_observations (location_id,timestamp_sec,temperature_c,payload_json) VALUES (?,?,?,?)"
@@ -293,6 +319,10 @@ async function insertObservations(env: Env, locationId: string, observations: Ob
   for (let offset = 0; offset < statements.length; offset += 100) {
     const results = await env.DB.batch(statements.slice(offset, offset + 100));
     for (const result of results) inserted += Number(result.meta?.changes || 0);
+  }
+  if (inserted > 0) {
+    await env.DB.prepare(`UPDATE cloud_observation_counts SET observation_count=observation_count+?
+      WHERE location_id=?`).bind(inserted,locationId).run();
   }
   return inserted;
 }
@@ -1176,14 +1206,14 @@ async function syncLocation(env: Env, locationId: string, nowMs = Date.now()): P
 }
 
 async function getCounts(env: Env, locationId: string): Promise<Record<string, number>> {
-  const observations = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?").bind(locationId).first<DbRow>();
+  const observationCount = await getObservationCount(env,locationId);
   const live = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_verified_forecasts WHERE location_id=? AND verification_method='LIVE'").bind(locationId).first<DbRow>();
   const replay = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_verified_forecasts WHERE location_id=? AND verification_method='WALK_FORWARD_REPLAY'").bind(locationId).first<DbRow>();
   const pending = await env.DB.prepare(`SELECT COUNT(*) AS count FROM forecast_vintages f
     LEFT JOIN cloud_verified_forecasts v ON v.forecast_id=f.id
     WHERE f.location_id=? AND f.source='templearn-algorithm' AND v.forecast_id IS NULL`).bind(locationId).first<DbRow>();
   return {
-    storedObservations: Number(observations?.count || 0),
+    storedObservations: observationCount,
     liveVerified: Number(live?.count || 0),
     walkForwardVerified: Number(replay?.count || 0),
     pendingForecasts: Number(pending?.count || 0)
@@ -1280,8 +1310,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     await ensureSchema(env);
     const locationId = url.searchParams.get("locationId") || env.LOCATION_ID;
     const state = await bootstrapState(env,locationId);
-    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?")
-      .bind(locationId).first<DbRow>();
+    const observationCount = await getObservationCount(env,locationId);
     return json({
       ok: true, locationId,
       complete: Number(state?.complete || 0) === 1,
@@ -1292,7 +1321,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       uploadedFeedbackRows: Number(state?.uploaded_feedback || 0),
       lastUploadedFeedbackTimestampSec: Number(state?.last_uploaded_feedback_timestamp_sec || 0),
       feedbackComplete: Number(state?.feedback_complete || 0) === 1,
-      cloudObservationCount: Number(count?.count || 0)
+      cloudObservationCount: observationCount
     });
   }
   if (url.pathname === "/v1/bootstrap/start" && request.method === "POST") {
@@ -1415,10 +1444,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     const locationId = String(body.locationId || env.LOCATION_ID);
     const state = await bootstrapState(env,locationId);
     if (!state) return json({ error: "Bootstrap was not started" },409);
-    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?")
-      .bind(locationId).first<DbRow>();
-    if (Number(count?.count || 0) < Number(state.expected_rows || 0)) {
-      return json({ error: "Historical upload is incomplete", expectedRows: Number(state.expected_rows || 0), cloudRows: Number(count?.count || 0) },409);
+    const observationCount = await getObservationCount(env,locationId);
+    if (observationCount < Number(state.expected_rows || 0)) {
+      return json({ error: "Historical upload is incomplete", expectedRows: Number(state.expected_rows || 0), cloudRows: observationCount },409);
     }
     if (Number(state.feedback_complete || 0) !== 1) {
       return json({ error: "Existing verified forecast feedback has not finished uploading" },409);
