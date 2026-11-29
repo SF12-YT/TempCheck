@@ -34,6 +34,8 @@ When the initial history and feedback migration complete, the Worker queues hist
 
 ## Ongoing operation
 
+Observation totals are maintained in a small D1 counter table and seeded once for databases created before this optimisation, avoiding a full historical `COUNT(*)` scan on every dashboard or hourly sync.
+
 The Worker has two schedules.
 
 **Hourly:**
