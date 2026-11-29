@@ -413,3 +413,8 @@ if __name__ == "__main__":
         self.assertIn("maxObservations = 3", worker)
         self.assertIn('crons = ["* * * * *"]', wrangler)
         self.assertIn('"/v1/training/status"', worker)
+        self.assertIn('CREATE TABLE IF NOT EXISTS cloud_observation_counts', worker)
+        self.assertIn('observation_count=observation_count+?', worker)
+        count_start = worker.index("async function getCounts")
+        count_end = worker.index("async function dashboard", count_start)
+        self.assertNotIn("COUNT(*) AS count FROM cloud_observations", worker[count_start:count_end])
