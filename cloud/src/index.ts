@@ -860,6 +860,9 @@ async function trainingStatus(env: Env, locationId: string): Promise<Record<stri
   const online = await env.DB.prepare(`SELECT COUNT(*) AS batches,MAX(to_timestamp_sec) AS through_sec,
     SUM(observations_processed) AS observations_processed,SUM(examples_learned) AS examples_learned
     FROM cloud_online_learning_log WHERE location_id=?`).bind(locationId).first<DbRow>();
+  const currentModel = await env.DB.prepare(
+    "SELECT model_fingerprint,training_run_id FROM cloud_model_state WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
   return {
     phase:String(row.phase),runId:row.run_id==null?null:String(row.run_id),
     runStatus:row.run_status==null?null:String(row.run_status),
@@ -873,6 +876,8 @@ async function trainingStatus(env: Env, locationId: string): Promise<Record<stri
     trainedExamplePresentations:Number(row.trained_presentations || 0),
     datasetFingerprint:String(row.dataset_fingerprint || row.dataset_hash || ""),
     modelFingerprint:row.model_fingerprint==null?null:String(row.model_fingerprint),
+    currentModelFingerprint:currentModel?.model_fingerprint==null?null:String(currentModel.model_fingerprint),
+    modelTrainingRunId:currentModel?.training_run_id==null?null:String(currentModel.training_run_id),
     validationMaeC:row.validation_mae_c==null?null:Number(row.validation_mae_c),
     validationBiasC:row.validation_bias_c==null?null:Number(row.validation_bias_c),
     startedAt:row.started_at==null?null:String(row.started_at),
