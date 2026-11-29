@@ -736,7 +736,11 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     .bind(locationId).first<DbRow>();
   if (!state) return;
   let phase = String(state.phase);
-  if (phase === "READY" || phase === "WAITING_DATA") return;
+  if (phase === "WAITING_DATA") return;
+  if (phase === "READY") {
+    await applyOnlineLearning(env,locationId,Math.floor(Date.now()/1000));
+    return;
+  }
   const location = await getLocation(env,locationId);
 
   if (phase === "PREPARE") {
@@ -904,7 +908,7 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
 }
 
 /** Apply new completed observations to the current cloud model without refitting history. */
-async function applyOnlineLearning(env: Env, locationId: string, nowSec: number): Promise<number> {
+async function applyOnlineLearning(env: Env, locationId: string, nowSec: number, maxObservations = 3): Promise<number> {
   const stored = await loadModel(env,locationId);
   if (!stored || stored.modelVersion !== MODEL_VERSION) return 0;
   let cursorSec = stored.model.trainingEndSec;
@@ -915,8 +919,8 @@ async function applyOnlineLearning(env: Env, locationId: string, nowSec: number)
     .filter((x):x is Observation=>x!==null).reverse();
   if (!cursorSec || history.length < 3) return 0;
   const nextRows = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
-    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT 3`)
-    .bind(locationId,cursorSec).all<DbRow>();
+    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT ?`)
+    .bind(locationId,cursorSec,Math.max(1,Math.min(8,Math.floor(maxObservations)))).all<DbRow>();
   const weights = [...stored.model.weights];
   let learned = 0;
   for (const row of nextRows.results || []) {
