@@ -266,6 +266,56 @@ async function ensureSchema(env: Env): Promise<void> {
     PRIMARY KEY(location_id,example_index),
     UNIQUE(location_id,target_timestamp_sec)
   )`).run();
+
+  for (const [column, declaration] of [
+    ["run_id", "TEXT"],
+    ["dataset_hash", "TEXT NOT NULL DEFAULT ''"],
+    ["trained_presentations", "INTEGER NOT NULL DEFAULT 0"]
+  ]) await ensureColumn(env, "cloud_training_state", column, declaration);
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_training_runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    location_id TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    snapshot_start_sec INTEGER NOT NULL,
+    snapshot_end_sec INTEGER NOT NULL,
+    source_observation_count INTEGER NOT NULL,
+    sampling_stride INTEGER NOT NULL,
+    prepared_examples INTEGER NOT NULL DEFAULT 0,
+    training_examples INTEGER NOT NULL DEFAULT 0,
+    validation_examples INTEGER NOT NULL DEFAULT 0,
+    epochs_required INTEGER NOT NULL,
+    epochs_completed INTEGER NOT NULL DEFAULT 0,
+    trained_presentations INTEGER NOT NULL DEFAULT 0,
+    dataset_fingerprint TEXT,
+    model_fingerprint TEXT,
+    validation_mae_c REAL,
+    validation_bias_c REAL,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  )`).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_cloud_training_runs_location ON cloud_training_runs(location_id,started_at)").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_job_leases (
+    location_id TEXT PRIMARY KEY NOT NULL,
+    owner TEXT NOT NULL,
+    lease_until_sec INTEGER NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_online_learning_log (
+    location_id TEXT NOT NULL,
+    from_timestamp_sec INTEGER NOT NULL,
+    to_timestamp_sec INTEGER NOT NULL,
+    observations_processed INTEGER NOT NULL,
+    examples_learned INTEGER NOT NULL,
+    model_version TEXT NOT NULL,
+    before_model_fingerprint TEXT NOT NULL,
+    after_model_fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(location_id,from_timestamp_sec),
+    CHECK(to_timestamp_sec > from_timestamp_sec)
+  )`).run();
+  await ensureColumn(env, "cloud_training_examples", "run_id", "TEXT");
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_recovery_state (
     location_id TEXT PRIMARY KEY NOT NULL,
     cursor_sec INTEGER NOT NULL DEFAULT 0,
