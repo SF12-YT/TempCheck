@@ -913,7 +913,7 @@ async function applyOnlineLearning(env: Env, locationId: string, nowSec: number)
     .filter((x):x is Observation=>x!==null).reverse();
   if (!cursorSec || history.length < 3) return 0;
   const nextRows = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
-    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT 32`)
+    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT 12`)
     .bind(locationId,cursorSec).all<DbRow>();
   const weights = [...stored.model.weights];
   let learned = 0;
