@@ -849,15 +849,37 @@ async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
 }
 
 async function trainingStatus(env: Env, locationId: string): Promise<Record<string,unknown> | null> {
-  const row = await env.DB.prepare(`SELECT phase,row_index,stride,source_end_sec,prepared_count,
-    epoch,example_offset,updated_at FROM cloud_training_state WHERE location_id=?`)
-    .bind(locationId).first<DbRow>();
+  const row = await env.DB.prepare(`SELECT s.phase,s.row_index,s.stride,s.source_end_sec,s.prepared_count,
+    s.epoch,s.example_offset,s.trained_presentations,s.dataset_hash,s.updated_at,s.run_id,
+    r.status AS run_status,r.snapshot_start_sec,r.snapshot_end_sec,r.source_observation_count,
+    r.training_examples,r.validation_examples,r.epochs_required,r.epochs_completed,r.dataset_fingerprint,
+    r.model_fingerprint,r.validation_mae_c,r.validation_bias_c,r.started_at,r.completed_at
+    FROM cloud_training_state s LEFT JOIN cloud_training_runs r ON r.run_id=s.run_id
+    WHERE s.location_id=?`).bind(locationId).first<DbRow>();
   if (!row) return null;
+  const online = await env.DB.prepare(`SELECT COUNT(*) AS batches,MAX(to_timestamp_sec) AS through_sec,
+    SUM(observations_processed) AS observations_processed,SUM(examples_learned) AS examples_learned
+    FROM cloud_online_learning_log WHERE location_id=?`).bind(locationId).first<DbRow>();
   return {
-    phase:String(row.phase),processedObservations:Number(row.row_index || 0),
-    samplingStride:Number(row.stride || 4),sourceEndTimestampSec:Number(row.source_end_sec || 0),
-    preparedExamples:Number(row.prepared_count || 0),epoch:Number(row.epoch || 0),
-    exampleOffset:Number(row.example_offset || 0),updatedAt:String(row.updated_at || "")
+    phase:String(row.phase),runId:row.run_id==null?null:String(row.run_id),
+    runStatus:row.run_status==null?null:String(row.run_status),
+    processedObservations:Number(row.row_index || 0),sourceObservationCount:Number(row.source_observation_count || 0),
+    snapshotStartTimestampSec:Number(row.snapshot_start_sec || 0),
+    snapshotEndTimestampSec:Number(row.snapshot_end_sec || row.source_end_sec || 0),
+    samplingStride:Number(row.stride || 4),preparedExamples:Number(row.prepared_count || 0),
+    trainingExamples:Number(row.training_examples || 0),validationExamples:Number(row.validation_examples || 0),
+    epoch:Number(row.epoch || 0),epochsRequired:Number(row.epochs_required || TRAINING_EPOCHS),
+    epochsCompleted:Number(row.epochs_completed ?? row.epoch ?? 0),
+    trainedExamplePresentations:Number(row.trained_presentations || 0),
+    datasetFingerprint:String(row.dataset_fingerprint || row.dataset_hash || ""),
+    modelFingerprint:row.model_fingerprint==null?null:String(row.model_fingerprint),
+    validationMaeC:row.validation_mae_c==null?null:Number(row.validation_mae_c),
+    validationBiasC:row.validation_bias_c==null?null:Number(row.validation_bias_c),
+    startedAt:row.started_at==null?null:String(row.started_at),
+    completedAt:row.completed_at==null?null:String(row.completed_at),
+    onlineLearning:{batches:Number(online?.batches||0),throughTimestampSec:Number(online?.through_sec||0),
+      observationsProcessed:Number(online?.observations_processed||0),examplesLearned:Number(online?.examples_learned||0)},
+    updatedAt:String(row.updated_at || "")
   };
 }
 
