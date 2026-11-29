@@ -4,7 +4,7 @@ compatibility_date = "2026-11-02"
 workers_dev = true
 
 [triggers]
-crons = ["0 * * * *", "* * * * *"]
+crons = ["* * * * *"]
 
 [[d1_databases]]
 binding = "DB"
