@@ -795,9 +795,10 @@ async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
     }
   }
   const existing = await env.DB.prepare(
-    "SELECT phase FROM cloud_training_state WHERE location_id=?"
+    "SELECT phase,run_id FROM cloud_training_state WHERE location_id=?"
   ).bind(locationId).first<DbRow>();
-  if (existing && String(existing.phase) !== "READY" && String(existing.phase) !== "WAITING_DATA") return;
+  if (existing && String(existing.phase) !== "READY" && String(existing.phase) !== "WAITING_DATA" &&
+      String(existing.run_id || "")) return;
 
   // Do not snapshot the training set until the historical outage backfill has
   // reached the recent 96-hour live-feed boundary. Otherwise a small archive
@@ -817,21 +818,34 @@ async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
     .bind(locationId).first<DbRow>();
   if (count < 32) return;
 
-  await env.DB.prepare("DELETE FROM cloud_training_examples WHERE location_id=?").bind(locationId).run();
   const stride = Math.max(4,Math.ceil(count / 4000));
-  await env.DB.prepare(`INSERT INTO cloud_training_state
-    (location_id,phase,cursor_sec,row_index,stride,source_end_sec,observation_start_sec,carry_json,
-     prepared_count,target_sum,epoch,example_offset,weights_json,validation_abs_sum,
-     validation_error_sum,validation_count,updated_at)
-    VALUES(?, 'PREPARE',0,0,?,?,?,'[]',0,0,0,0,NULL,0,0,0,?)
-    ON CONFLICT(location_id) DO UPDATE SET
-      phase='PREPARE',cursor_sec=0,row_index=0,stride=excluded.stride,
-      source_end_sec=excluded.source_end_sec,observation_start_sec=excluded.observation_start_sec,
-      carry_json='[]',prepared_count=0,target_sum=0,epoch=0,example_offset=0,
-      weights_json=NULL,validation_abs_sum=0,validation_error_sum=0,validation_count=0,
-      updated_at=excluded.updated_at`)
-    .bind(locationId,stride,Number(summary?.last_ts || 0),Number(summary?.first_ts || 0),
-      new Date().toISOString()).run();
+  const runId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const snapshotStartSec = Number(summary?.first_ts || 0);
+  const snapshotEndSec = Number(summary?.last_ts || 0);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM cloud_training_examples WHERE location_id=?").bind(locationId),
+    env.DB.prepare(`UPDATE cloud_training_runs SET status='SUPERSEDED',updated_at=?
+      WHERE location_id=? AND status NOT IN ('COMPLETE','SUPERSEDED')`).bind(now,locationId),
+    env.DB.prepare(`INSERT INTO cloud_training_runs
+      (run_id,location_id,model_version,status,snapshot_start_sec,snapshot_end_sec,
+       source_observation_count,sampling_stride,prepared_examples,training_examples,validation_examples,
+       epochs_required,epochs_completed,trained_presentations,started_at,updated_at)
+      VALUES(?,?,?,'PREPARING',?,?,?,?,0,0,0,?,0,0,?,?)`)
+      .bind(runId,locationId,MODEL_VERSION,snapshotStartSec,snapshotEndSec,count,stride,TRAINING_EPOCHS,now,now),
+    env.DB.prepare(`INSERT INTO cloud_training_state
+      (location_id,phase,cursor_sec,row_index,stride,source_end_sec,observation_start_sec,carry_json,
+       prepared_count,target_sum,epoch,example_offset,weights_json,validation_abs_sum,
+       validation_error_sum,validation_count,run_id,dataset_hash,trained_presentations,updated_at)
+      VALUES(?, 'PREPARE',0,0,?,?,?,'[]',0,0,0,0,NULL,0,0,0,?,'',0,?)
+      ON CONFLICT(location_id) DO UPDATE SET
+        phase='PREPARE',cursor_sec=0,row_index=0,stride=excluded.stride,
+        source_end_sec=excluded.source_end_sec,observation_start_sec=excluded.observation_start_sec,
+        carry_json='[]',prepared_count=0,target_sum=0,epoch=0,example_offset=0,
+        weights_json=NULL,validation_abs_sum=0,validation_error_sum=0,validation_count=0,
+        run_id=excluded.run_id,dataset_hash='',trained_presentations=0,updated_at=excluded.updated_at`)
+      .bind(locationId,stride,snapshotEndSec,snapshotStartSec,runId,now)
+  ]);
 }
 
 async function trainingStatus(env: Env, locationId: string): Promise<Record<string,unknown> | null> {
