@@ -1152,7 +1152,19 @@ async function applyOnlineLearning(env: Env, locationId: string, nowSec: number,
   if (cursorSec <= stored.model.trainingEndSec) return 0;
   const model = {...stored.model,weights,trainingExamples:stored.model.trainingExamples+learned,
     trainedAtSec:nowSec,trainingEndSec:cursorSec};
-  await saveTrainedModel(env,locationId,model,{context:stored.context,timezone:stored.timezone},cursorSec);
+  const beforeFingerprint = await sha256Hex(JSON.stringify(stored.model.weights));
+  const afterFingerprint = await sha256Hex(JSON.stringify(weights));
+  const fromTimestampSec = stored.model.trainingEndSec;
+  const createdAt = new Date().toISOString();
+  await saveTrainedModel(env,locationId,model,{context:stored.context,timezone:stored.timezone},cursorSec,{
+    modelFingerprint:afterFingerprint,
+    extraStatements:[env.DB.prepare(`INSERT INTO cloud_online_learning_log
+      (location_id,from_timestamp_sec,to_timestamp_sec,observations_processed,examples_learned,
+       model_version,before_model_fingerprint,after_model_fingerprint,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`)
+      .bind(locationId,fromTimestampSec,cursorSec,(nextRows.results || []).length,learned,MODEL_VERSION,
+        beforeFingerprint,afterFingerprint,createdAt)]
+  });
   return learned;
 }
 
