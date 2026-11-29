@@ -989,20 +989,40 @@ async function recordVerifiedForecast(
 }
 
 async function reconcileLiveForecasts(env: Env, locationId: string, observations: Observation[], verifiedAtSec: number): Promise<number> {
-  let verified = 0;
-  for (const actual of observations) {
-    const rows = await env.DB.prepare(`SELECT id,payload_json FROM forecast_vintages
-      WHERE location_id=? AND source='templearn-algorithm' AND target_time=?`)
-      .bind(locationId,iso(actual.timestampSec)).all<DbRow>();
-    for (const row of rows.results || []) {
-      let prediction: PredictionResult;
-      try { prediction = JSON.parse(String(row.payload_json)) as PredictionResult; } catch { continue; }
-      if (!Number.isFinite(prediction.predictedTempC)) continue;
-      await recordVerifiedForecast(env,locationId,Number(row.id),prediction,actual.temperatureC,"LIVE",verifiedAtSec);
-      verified++;
-    }
+  if (!observations.length) return 0;
+  const minTimestamp = Math.min(...observations.map(row=>row.timestampSec));
+  const maxTimestamp = Math.max(...observations.map(row=>row.timestampSec));
+  const rows = await env.DB.prepare(`SELECT f.id,f.payload_json,o.timestamp_sec,o.temperature_c
+    FROM forecast_vintages f
+    INNER JOIN cloud_observations o ON o.location_id=f.location_id
+      AND o.timestamp_sec=CAST(strftime('%s',f.target_time) AS INTEGER)
+    LEFT JOIN cloud_verified_forecasts v ON v.forecast_id=f.id
+    WHERE f.location_id=? AND f.source='templearn-algorithm'
+      AND f.target_time>=? AND f.target_time<=? AND v.forecast_id IS NULL
+    ORDER BY f.target_time ASC LIMIT 200`)
+    .bind(locationId,iso(minTimestamp),iso(maxTimestamp)).all<DbRow>();
+  const statements: D1PreparedStatement[] = [];
+  for (const row of rows.results || []) {
+    let prediction: PredictionResult;
+    try { prediction = JSON.parse(String(row.payload_json)) as PredictionResult; } catch { continue; }
+    const predicted = finiteNumber(prediction.predictedTempC);
+    const actual = finiteNumber(Number(row.temperature_c));
+    if (predicted === null || actual === null) continue;
+    const error = actual - predicted;
+    statements.push(env.DB.prepare(`INSERT OR IGNORE INTO cloud_verified_forecasts
+      (forecast_id,location_id,target_timestamp_sec,predicted_temp_c,actual_temp_c,local_hour,
+       temperature_trend_c,cloud_cover_pct,solar_radiation_wm2,weather_code,error_c,verification_method,verified_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .bind(Number(row.id),locationId,Number(row.timestamp_sec),predicted,actual,
+        prediction.localHour,prediction.temperatureTrendC,prediction.cloudCoverPct,
+        prediction.solarRadiationWm2,prediction.weatherCode,error,"LIVE",iso(verifiedAtSec)));
   }
-  return verified;
+  let inserted = 0;
+  for (let offset=0;offset<statements.length;offset+=100) {
+    const result = await env.DB.batch(statements.slice(offset,offset+100));
+    for (const item of result) inserted += Number(item.meta?.changes || 0);
+  }
+  return inserted;
 }
 
 async function runWalkForwardReplay(env: Env, locationId: string, nowSec: number): Promise<number> {
