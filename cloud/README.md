@@ -5,8 +5,8 @@ The Cloudflare Worker is the **authoritative TempLearn forecasting and learning 
 ## Cloud engine
 
 - `src/inference.ts`: the 62-feature temperature model, feature construction, base prediction and continuous verified-error correction.
-- `src/trainer.ts`: the 250-epoch ridge-regression trainer, chronological 80/20 validation, 4,000-example sampling, local training and shared cross-location model.
-- `src/index.ts`: historical bootstrap, observation ingestion, training orchestration, walk-forward replay, forecast vintages, live verification, dashboard/API and hourly scheduled execution.
+- `src/trainer.ts`: the original ridge-regression trainer retained for reference; the active Worker uses checkpointed, bounded 62-feature training steps stored in D1.
+- `src/index.ts`: historical bootstrap, resumable observation recovery, staged training, forecast vintages, live verification, dashboard/API and scheduled execution.
 - D1 stores hourly observations, local/shared model weights and validation statistics, imported legacy feedback, cloud-verified forecasts, replay state and issued forecast vintages.
 
 The TypeScript engine is a port of the Android Kotlin implementation. It retains the 62 feature positions, normalisation, training constants, chronological split, geographic shared model, local prior regularisation, prediction correction and walk-forward verification. The cloud implementation should be treated as authoritative; the local Kotlin algorithms are retained in the repository during the migration for reference and regression checks, but are no longer called by the active sync or dashboard path.
@@ -30,18 +30,22 @@ shortwave_radiation
 
 It sets `past_hours=96`, `forecast_hours=0`, `timeformat=unixtime`, temperature in Celsius, wind in km/h, precipitation in mm and `models=best_match`. Future provider temperature forecasts are not used as prediction inputs. The source values are Open-Meteo Best Match model-derived past-hour estimates, not direct thermometer observations.
 
-When the initial history and feedback migration complete, the Worker trains the local model and the shared model, runs walk-forward replay for the recent completed period, reconciles saved cloud forecast vintages against later input data and generates the next-hour TempLearn prediction.
+When the initial history and feedback migration complete, the Worker queues historical feature preparation. Preparation is paged through D1 and does not block bootstrap completion. Once enough examples are prepared, a simple baseline keeps forecasts available while the fitted model is trained in small, checkpointed batches. The completed model replaces the baseline after validation.
 
 ## Ongoing operation
 
-The Worker runs hourly from its Cron Trigger:
+The Worker has two schedules.
 
-1. Retrieves the latest 96 completed past hours for each bootstrapped location.
-2. Inserts only new timestamps and leaves previously stored rows untouched.
-3. Verifies cloud forecast vintages whose target timestamp now has a completed input record.
-4. Re-trains local/shared models when new observations arrive.
-5. Performs walk-forward replay with feedback limited to targets that occurred before each replay prediction.
-6. Generates and stores the next-hour TempLearn forecast.
+**Hourly:**
+
+1. Recovers older missing observations in a resumable window of up to seven days using the Open-Meteo Historical Weather API, stopping before the most recent 96 hours.
+2. Retrieves the latest 96 completed past hours from Open-Meteo Best Match.
+3. Inserts only missing timestamps and leaves existing observations untouched.
+4. Verifies saved cloud forecast vintages against completed observations.
+5. Applies bounded online updates using newly collected observations.
+6. Generates and stores the next-hour TempLearn forecast using the last completed model.
+
+**Every minute:** performs one small, resumable feature-preparation or model-training batch. Training progress and weights are checkpointed in D1, so a terminated invocation can be retried without restarting the job. The last completed model remains available while a replacement is being trained.
 
 Android downloads the cloud dashboard and forecast, caches model statistics and recent observations for the UI, and displays cached cloud forecasts. Reopening the app retrieves the latest cloud state. The cloud continues operating when the phone is offline.
 
@@ -71,11 +75,14 @@ The current prototype embeds the sync key in the APK, which makes it extractable
 - `POST /v1/bootstrap/feedback/complete` — finish legacy feedback transfer.
 - `POST /v1/bootstrap/complete` — close initial transfer and train/run the cloud engine.
 - `POST /v1/sync` — retrieve new 96-hour input data, learn, verify and forecast.
-- `GET /v1/dashboard?locationId=...` — cached model, recent observations, latest cloud forecast and counts.
+- `GET /v1/dashboard?locationId=...` — cached model, training progress, recent observations, latest cloud forecast and counts.
+- `GET /v1/training/status?locationId=...` — staged training phase and checkpoint progress.
 - `GET /v1/forecasts?locationId=...&from=...&to=...` — stored forecast vintages.
 
 All `/v1/*` endpoints other than the read-only forecast-vintage endpoint require the `x-templearn-key` header. The forecast-vintage endpoint is read-only and exposes predictions only.
 
 ## Runtime plan
 
-This workload is heavier than a simple API proxy: initial transfer writes hundreds of thousands of observation rows, and the trainer executes 250 epochs over up to 4,000 examples per location. Cloudflare Workers Free allows 10 ms of CPU per invocation. TempLearn must therefore split feature preparation, model fitting, and replay into resumable, bounded requests rather than relying on a long-running training request. Do not configure a paid-only `limits.cpu_ms` value. The single-location shared model reuses the local fit to avoid duplicate computation. D1 daily write quotas still apply; the resumable transfer allows upload to continue across quota windows.
+Cloudflare Workers Free provides 10 ms of CPU per Worker invocation. TempLearn therefore separates collection from training: hourly invocations handle data recovery, verification and forecasts, while a minutely Cron Trigger handles one bounded training step. Historical features are prepared from timestamp pages of 256 observations, with no more than 4,000 sampled examples stored per location. The staged optimizer uses eight mini-batch epochs with 64-example batches and a separate chronological validation tail. Its cursor, weights and validation accumulators are persisted after every step. New observations are incorporated through bounded online updates instead of retraining the historical archive every hour.
+
+The backfill cursor advances through up to seven days per hourly execution using the Open-Meteo Historical Weather API, while the latest 96 completed hours continue to come from the Best Match Forecast API. Historical API values may differ slightly from the original Best Match feed; timestamp uniqueness prevents existing observations from being overwritten. The minutely schedule uses 1,440 invocations per day, within the Workers Free daily request allowance, and D1 writes remain small and resumable. Do not configure a paid-only `limits.cpu_ms` value.
