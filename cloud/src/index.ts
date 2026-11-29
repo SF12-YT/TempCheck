@@ -730,10 +730,10 @@ async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
   ) - 96 * HOUR;
   if (!recovery || Number(recovery.cursor_sec || 0) < recoveryCutoffSec) return;
 
-  const summary = await env.DB.prepare(`SELECT COUNT(*) AS count,MIN(timestamp_sec) AS first_ts,
+  const count = await getObservationCount(env,locationId);
+  const summary = await env.DB.prepare(`SELECT MIN(timestamp_sec) AS first_ts,
     MAX(timestamp_sec) AS last_ts FROM cloud_observations WHERE location_id=?`)
     .bind(locationId).first<DbRow>();
-  const count = Number(summary?.count || 0);
   if (count < 32) return;
 
   await env.DB.prepare("DELETE FROM cloud_training_examples WHERE location_id=?").bind(locationId).run();
