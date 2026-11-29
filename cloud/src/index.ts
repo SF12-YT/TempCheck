@@ -718,6 +718,18 @@ async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
   ).bind(locationId).first<DbRow>();
   if (existing && String(existing.phase) !== "READY" && String(existing.phase) !== "WAITING_DATA") return;
 
+  // Do not snapshot the training set until the historical outage backfill has
+  // reached the recent 96-hour live-feed boundary. Otherwise a small archive
+  // could be fully prepared before later backfill pages are inserted.
+  const location = await getLocation(env,locationId);
+  const recovery = await env.DB.prepare(
+    "SELECT cursor_sec FROM cloud_recovery_state WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  const recoveryCutoffSec = localHourFloorTimestampSec(
+    Math.floor(Date.now()/1000),location.timezone
+  ) - 96 * HOUR;
+  if (!recovery || Number(recovery.cursor_sec || 0) < recoveryCutoffSec) return;
+
   const summary = await env.DB.prepare(`SELECT COUNT(*) AS count,MIN(timestamp_sec) AS first_ts,
     MAX(timestamp_sec) AS last_ts FROM cloud_observations WHERE location_id=?`)
     .bind(locationId).first<DbRow>();
