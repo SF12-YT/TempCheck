@@ -410,6 +410,6 @@ if __name__ == "__main__":
         self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_examples", worker)
         self.assertIn("PREPARE_EXAMPLES_PER_STEP = 4", worker)
         self.assertIn("TRAIN_BATCH_SIZE = 64", worker)
-        self.assertIn("LIMIT 3", worker)
+        self.assertIn("maxObservations = 3", worker)
         self.assertIn('crons = ["* * * * *"]', wrangler)
         self.assertIn('"/v1/training/status"', worker)
