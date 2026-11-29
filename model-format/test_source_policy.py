@@ -429,6 +429,12 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIn("trainedExamplePresentations", worker)
         self.assertIn("await env.DB.batch([modelWrite,...(audit.extraStatements || [])])", worker)
 
+    def test_training_preparation_does_not_skip_unconsumed_short_final_pages(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        self.assertIn("let consumedRows = 0", worker)
+        self.assertIn("consumedRows === rows.length", worker)
+        self.assertIn("Only mark preparation complete after every fetched row was read", worker)
+
     def test_cloud_training_and_online_learning_are_serialized_and_exactly_once(self):
         worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
         self.assertIn("CREATE TABLE IF NOT EXISTS cloud_job_leases", worker)
