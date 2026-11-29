@@ -652,7 +652,7 @@ async function trainModel(env: Env, locationId: string, beforeTimestampSec?: num
 }
 
 
-const PREPARE_ROWS_PER_STEP = 128;
+const PREPARE_ROWS_PER_STEP = 256;
 const PREPARE_EXAMPLES_PER_STEP = 4;
 const TRAIN_BATCH_SIZE = 64;
 const TRAINING_EPOCHS = 8;
@@ -746,10 +746,12 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
   if (phase === "PREPARE") {
     const cursorSec = Number(state.cursor_sec || 0);
     const sourceEndSec = Number(state.source_end_sec || 0);
+    const stride = Number(state.stride || 4);
+    const pageLimit = Math.min(PREPARE_ROWS_PER_STEP,Math.max(4,stride*PREPARE_EXAMPLES_PER_STEP));
     const result = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
       WHERE location_id=? AND timestamp_sec>? AND timestamp_sec<=?
       ORDER BY timestamp_sec ASC LIMIT ?`)
-      .bind(locationId,cursorSec,sourceEndSec,PREPARE_ROWS_PER_STEP).all<DbRow>();
+      .bind(locationId,cursorSec,sourceEndSec,pageLimit).all<DbRow>();
     const rows = result.results || [];
     let window: Array<{timestampSec:number;observation:Observation|null}> = [];
     try { window = JSON.parse(String(state.carry_json || "[]")); } catch { window = []; }
@@ -784,7 +786,7 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     }
     let nextPhase = phase;
     let weightsJson = state.weights_json == null ? null : String(state.weights_json);
-    if (rows.length < PREPARE_ROWS_PER_STEP) {
+    if (rows.length < pageLimit) {
       if (preparedCount < 8) {
         nextPhase = "WAITING_DATA";
       } else {
