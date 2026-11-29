@@ -392,3 +392,24 @@ class SourcePolicyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+    def test_cloud_sync_uses_resumable_training_and_recovery(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        wrangler = (ROOT / "cloud/wrangler.toml").read_text(encoding="utf-8")
+        sync_start = worker.index("async function syncLocation")
+        sync_end = worker.index("async function getCounts", sync_start)
+        sync = worker[sync_start:sync_end]
+        scheduled_start = worker.index("async scheduled")
+        scheduled = worker[scheduled_start:]
+
+        self.assertIn("recoverOlderGap(env,locationId,nowSec)", sync)
+        self.assertIn("processTrainingStep(env,locationId)", scheduled)
+        self.assertNotIn("trainModel(env,locationId)", sync)
+        self.assertNotIn("runWalkForwardReplay(env,locationId", sync)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_state", worker)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_examples", worker)
+        self.assertIn("PREPARE_EXAMPLES_PER_STEP = 4", worker)
+        self.assertIn("TRAIN_BATCH_SIZE = 64", worker)
+        self.assertIn("LIMIT 3", worker)
+        self.assertIn('crons = ["* * * * *"]', wrangler)
+        self.assertIn('"/v1/training/status"', worker)
