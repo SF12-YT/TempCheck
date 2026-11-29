@@ -640,7 +640,7 @@ async function trainModel(env: Env, locationId: string, beforeTimestampSec?: num
 }
 
 
-const PREPARE_ROWS_PER_STEP = 256;
+const PREPARE_ROWS_PER_STEP = 128;
 const TRAIN_BATCH_SIZE = 64;
 const TRAINING_EPOCHS = 8;
 const TRAINING_LEARNING_RATE = 0.005;
@@ -728,9 +728,9 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
       rowIndex++;
       nextCursor = timestampSec;
       if ((rowIndex - 1) % Number(state.stride || 4) !== 3 || window.length !== 4) continue;
-      const readings = window.map(item=>item.observation);
-      if (readings.some(item=>item===null)) continue;
-      const complete = readings as Observation[];
+      const complete = window.map(item=>item.observation)
+        .filter((item): item is Observation => item !== null);
+      if (complete.length !== 4) continue;
       if (complete.some((item,index)=>index>0&&item.timestampSec-complete[index-1].timestampSec!==HOUR)) continue;
       const target = complete[3];
       const features = makeFeatures(target.timestampSec,[complete[2],complete[1],complete[0]],
@@ -743,9 +743,6 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
       preparedCount++;
       targetSum += normalized;
     }
-    for (let offset=0;offset<inserts.length;offset+=64) {
-      await env.DB.batch(inserts.slice(offset,offset+64));
-    }
     let nextPhase = phase;
     let weightsJson = state.weights_json == null ? null : String(state.weights_json);
     if (rows.length < PREPARE_ROWS_PER_STEP) {
@@ -753,22 +750,18 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
         nextPhase = "WAITING_DATA";
       } else {
         nextPhase = "TRAIN";
-        const baseline = Array<number>(62).fill(0);
-        baseline[0] = targetSum / preparedCount;
-        weightsJson = JSON.stringify(baseline);
-        const baselineModel: LearnedModel = {
-          weights:baseline,trainingExamples:preparedCount,validationMaeC:Number.NaN,
-          validationBiasC:Number.NaN,validationExamples:0,trainedAtSec:Math.floor(Date.now()/1000),
-          trainingStartSec:Number(state.observation_start_sec || 0),
-          trainingEndSec:sourceEndSec,trainedLocationCount:1,trainingPriorWeights:null
-        };
-        await saveTrainedModel(env,locationId,baselineModel,location,sourceEndSec);
+        const initialWeights = Array<number>(62).fill(0);
+        initialWeights[0] = targetSum / preparedCount;
+        weightsJson = JSON.stringify(initialWeights);
       }
     }
-    await env.DB.prepare(`UPDATE cloud_training_state SET phase=?,cursor_sec=?,row_index=?,
+    // D1 batches are transactional: commit the prepared samples and their cursor
+    // together so a retry cannot skip rows or inflate the prepared-example count.
+    const checkpoint = env.DB.prepare(`UPDATE cloud_training_state SET phase=?,cursor_sec=?,row_index=?,
       carry_json=?,prepared_count=?,target_sum=?,weights_json=?,updated_at=? WHERE location_id=?`)
       .bind(nextPhase,nextCursor,rowIndex,JSON.stringify(window.slice(-3)),preparedCount,targetSum,
-        weightsJson,new Date().toISOString(),locationId).run();
+        weightsJson,new Date().toISOString(),locationId);
+    await env.DB.batch([...inserts,checkpoint]);
     return;
   }
 
@@ -844,18 +837,7 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     }
     offset += rows.length;
     if (!rows.length || offset >= preparedCount) {
-      const model: LearnedModel = {
-        weights,trainingExamples:preparedCount,
-        validationMaeC:count?absSum/count:Number.NaN,
-        validationBiasC:count?errorSum/count:Number.NaN,
-        validationExamples:count,
-        trainedAtSec:Math.floor(Date.now()/1000),
-        trainingStartSec:Number(state.observation_start_sec || 0),
-        trainingEndSec:Number(state.source_end_sec || 0),
-        trainedLocationCount:1,trainingPriorWeights:null
-      };
-      await saveTrainedModel(env,locationId,model,location,Number(state.source_end_sec || 0));
-      await env.DB.prepare(`UPDATE cloud_training_state SET phase='READY',weights_json=?,
+      await env.DB.prepare(`UPDATE cloud_training_state SET phase='FINALIZE',weights_json=?,
         validation_abs_sum=?,validation_error_sum=?,validation_count=?,updated_at=?
         WHERE location_id=?`)
         .bind(JSON.stringify(weights),absSum,errorSum,count,new Date().toISOString(),locationId).run();
@@ -864,6 +846,25 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
         validation_error_sum=?,validation_count=?,updated_at=? WHERE location_id=?`)
         .bind(offset,absSum,errorSum,count,new Date().toISOString(),locationId).run();
     }
+  }
+
+  if (phase === "FINALIZE") {
+    const count = Number(state.validation_count || 0);
+    const model: LearnedModel = {
+      weights,trainingExamples:preparedCount,
+      validationMaeC:count?Number(state.validation_abs_sum || 0)/count:Number.NaN,
+      validationBiasC:count?Number(state.validation_error_sum || 0)/count:Number.NaN,
+      validationExamples:count,
+      trainedAtSec:Math.floor(Date.now()/1000),
+      trainingStartSec:Number(state.observation_start_sec || 0),
+      trainingEndSec:Number(state.source_end_sec || 0),
+      trainedLocationCount:1,trainingPriorWeights:null
+    };
+    // Keep the model write repeatable: if the invocation is interrupted after
+    // saving weights, FINALIZE simply upserts the same completed model again.
+    await saveTrainedModel(env,locationId,model,location,Number(state.source_end_sec || 0));
+    await env.DB.prepare("UPDATE cloud_training_state SET phase='READY',updated_at=? WHERE location_id=?")
+      .bind(new Date().toISOString(),locationId).run();
   }
 }
 
@@ -1403,11 +1404,13 @@ export default {
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
     await ensureSchema(env);
     const rows = await env.DB.prepare("SELECT location_id FROM cloud_bootstrap_state WHERE complete=1").all<DbRow>();
+    const runHourlySync = new Date(event.scheduledTime).getUTCMinutes() === 0;
     for (const row of rows.results || []) {
       const locationId = String(row.location_id);
-      // The hourly trigger collects and verifies weather. The every-minute trigger
-      // performs one bounded slice of persistent training work.
-      if (event.cron === "0 * * * *") {
+      // A single minutely trigger handles both jobs. At minute zero it performs
+      // the hourly collection first, then exactly one training checkpoint. This
+      // avoids two concurrent Cron invocations racing the same D1 cursor.
+      if (runHourlySync) {
         try { await syncLocation(env,locationId,event.scheduledTime); }
         catch { /* The next hourly run resumes from the persisted recovery cursor. */ }
       }
