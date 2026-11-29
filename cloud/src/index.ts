@@ -653,6 +653,7 @@ async function trainModel(env: Env, locationId: string, beforeTimestampSec?: num
 
 
 const PREPARE_ROWS_PER_STEP = 128;
+const PREPARE_EXAMPLES_PER_STEP = 4;
 const TRAIN_BATCH_SIZE = 64;
 const TRAINING_EPOCHS = 8;
 const TRAINING_LEARNING_RATE = 0.005;
@@ -754,6 +755,7 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     let nextCursor = cursorSec;
     const inserts: D1PreparedStatement[] = [];
     for (const row of rows) {
+      if (inserts.length >= PREPARE_EXAMPLES_PER_STEP) break;
       const timestampSec = Number(row.timestamp_sec);
       const observation = parsePayload(row.payload_json);
       window.push({timestampSec,observation});
@@ -913,7 +915,7 @@ async function applyOnlineLearning(env: Env, locationId: string, nowSec: number)
     .filter((x):x is Observation=>x!==null).reverse();
   if (!cursorSec || history.length < 3) return 0;
   const nextRows = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
-    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT 12`)
+    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT 3`)
     .bind(locationId,cursorSec).all<DbRow>();
   const weights = [...stored.model.weights];
   let learned = 0;
@@ -1020,7 +1022,7 @@ async function reconcileLiveForecasts(env: Env, locationId: string, observations
     LEFT JOIN cloud_verified_forecasts v ON v.forecast_id=f.id
     WHERE f.location_id=? AND f.source='templearn-algorithm'
       AND f.target_time>=? AND f.target_time<=? AND v.forecast_id IS NULL
-    ORDER BY f.target_time ASC LIMIT 200`)
+    ORDER BY f.target_time ASC LIMIT 64`)
     .bind(locationId,iso(minTimestamp),iso(maxTimestamp)).all<DbRow>();
   const statements: D1PreparedStatement[] = [];
   for (const row of rows.results || []) {
