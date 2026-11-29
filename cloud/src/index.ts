@@ -906,6 +906,8 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     const cursorSec = Number(state.cursor_sec || 0);
     const sourceEndSec = Number(state.source_end_sec || 0);
     const stride = Number(state.stride || 4);
+    const runId = String(state.run_id || "");
+    if (!runId) return;
     const pageLimit = Math.min(PREPARE_ROWS_PER_STEP,Math.max(4,stride*PREPARE_EXAMPLES_PER_STEP));
     const result = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
       WHERE location_id=? AND timestamp_sec>? AND timestamp_sec<=?
@@ -917,6 +919,7 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     let rowIndex = Number(state.row_index || 0);
     let preparedCount = Number(state.prepared_count || 0);
     let targetSum = Number(state.target_sum || 0);
+    let datasetHash = String(state.dataset_hash || "");
     let nextCursor = cursorSec;
     const inserts: D1PreparedStatement[] = [];
     for (const row of rows) {
@@ -927,7 +930,7 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
       if (window.length > 4) window.shift();
       rowIndex++;
       nextCursor = timestampSec;
-      if ((rowIndex - 1) % Number(state.stride || 4) !== 3 || window.length !== 4) continue;
+      if ((rowIndex - 1) % stride !== 3 || window.length !== 4) continue;
       const complete = window.map(item=>item.observation)
         .filter((item): item is Observation => item !== null);
       if (complete.length !== 4) continue;
@@ -936,10 +939,14 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
       const features = makeFeatures(target.timestampSec,[complete[2],complete[1],complete[0]],
         location.timezone,location.context);
       const normalized = (target.temperatureC-20)/10;
+      const featuresJson = JSON.stringify(features);
+      const sampleRecord = JSON.stringify({targetTimestampSec:target.timestampSec,features,
+        targetNormalized:normalized,actualC:target.temperatureC});
+      datasetHash = await sha256Hex(datasetHash + "\n" + sampleRecord);
       inserts.push(env.DB.prepare(`INSERT OR IGNORE INTO cloud_training_examples
-        (location_id,example_index,target_timestamp_sec,features_json,target_normalized,actual_c)
-        VALUES(?,?,?,?,?,?)`).bind(locationId,preparedCount,target.timestampSec,
-          JSON.stringify(features),normalized,target.temperatureC));
+        (location_id,run_id,example_index,target_timestamp_sec,features_json,target_normalized,actual_c)
+        VALUES(?,?,?,?,?,?,?)`).bind(locationId,runId,preparedCount,target.timestampSec,
+          featuresJson,normalized,target.temperatureC));
       preparedCount++;
       targetSum += normalized;
     }
@@ -955,16 +962,24 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
         weightsJson = JSON.stringify(initialWeights);
       }
     }
-    // D1 batches are transactional: commit the prepared samples and their cursor
-    // together so a retry cannot skip rows or inflate the prepared-example count.
+    const now = new Date().toISOString();
+    const trainCount = preparedCount >= 2
+      ? Math.min(Math.max(Math.floor(preparedCount*0.8),1),preparedCount-1) : 0;
+    const validationCount = Math.max(0,preparedCount-trainCount);
+    // Samples, the resumable cursor and the rolling SHA-256 manifest are committed
+    // together. A retried invocation cannot skip or double-count a sample.
     const checkpoint = env.DB.prepare(`UPDATE cloud_training_state SET phase=?,cursor_sec=?,row_index=?,
-      carry_json=?,prepared_count=?,target_sum=?,weights_json=?,updated_at=? WHERE location_id=?`)
+      carry_json=?,prepared_count=?,target_sum=?,weights_json=?,dataset_hash=?,updated_at=?
+      WHERE location_id=? AND run_id=?`)
       .bind(nextPhase,nextCursor,rowIndex,JSON.stringify(window.slice(-3)),preparedCount,targetSum,
-        weightsJson,new Date().toISOString(),locationId);
-    await env.DB.batch([...inserts,checkpoint]);
+        weightsJson,datasetHash,now,locationId,runId);
+    const audit = env.DB.prepare(`UPDATE cloud_training_runs SET status=?,prepared_examples=?,
+      training_examples=?,validation_examples=?,dataset_fingerprint=?,updated_at=? WHERE run_id=?`)
+      .bind(nextPhase==="TRAIN"?"TRAINING":nextPhase==="WAITING_DATA"?"WAITING_DATA":"PREPARING",
+        preparedCount,trainCount,validationCount,datasetHash,now,runId);
+    await env.DB.batch([...inserts,checkpoint,audit]);
     return;
   }
-
   const preparedCount = Number(state.prepared_count || 0);
   const trainingCount = Math.min(Math.max(Math.floor(preparedCount * 0.8),1),preparedCount-1);
   let weights: number[];
