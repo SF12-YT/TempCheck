@@ -389,10 +389,6 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIn('getHeaderField("Retry-After")', client)
         self.assertIn('MAX_RETRIES = 4', client)
 
-
-if __name__ == "__main__":
-    unittest.main()
-
     def test_cloud_sync_uses_resumable_training_and_recovery(self):
         worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
         wrangler = (ROOT / "cloud/wrangler.toml").read_text(encoding="utf-8")
@@ -413,8 +409,36 @@ if __name__ == "__main__":
         self.assertIn("maxObservations = 3", worker)
         self.assertIn('crons = ["* * * * *"]', wrangler)
         self.assertIn('"/v1/training/status"', worker)
-        self.assertIn('CREATE TABLE IF NOT EXISTS cloud_observation_counts', worker)
-        self.assertIn('observation_count=observation_count+?', worker)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_observation_counts", worker)
+        self.assertIn("observation_count=observation_count+?", worker)
         count_start = worker.index("async function getCounts")
         count_end = worker.index("async function dashboard", count_start)
         self.assertNotIn("COUNT(*) AS count FROM cloud_observations", worker[count_start:count_end])
+
+    def test_cloud_training_has_lineage_fingerprints_and_completion_proof(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_runs", worker)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_online_learning_log", worker)
+        self.assertIn("dataset_hash", worker)
+        self.assertIn("dataset_fingerprint", worker)
+        self.assertIn("model_fingerprint", worker)
+        self.assertIn("crypto.subtle.digest", worker)
+        self.assertIn("trained_presentations", worker)
+        self.assertIn("epochs_completed", worker)
+        self.assertIn("status='COMPLETE'", worker)
+        self.assertIn("trainedExamplePresentations", worker)
+        self.assertIn("await env.DB.batch([modelWrite,...(audit.extraStatements || [])])", worker)
+
+    def test_cloud_training_and_online_learning_are_serialized_and_exactly_once(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_job_leases", worker)
+        self.assertIn("ON CONFLICT(location_id) DO UPDATE SET owner=excluded.owner", worker)
+        self.assertIn("WHERE cloud_job_leases.lease_until_sec < ?", worker)
+        self.assertIn("INSERT INTO cloud_online_learning_log", worker)
+        self.assertIn("PRIMARY KEY(location_id,from_timestamp_sec)", worker)
+        self.assertIn("run_id=? AND example_index>=?", worker)
+        self.assertIn("WHERE location_id=? AND run_id=?", worker)
+
+
+if __name__ == "__main__":
+    unittest.main()
