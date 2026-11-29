@@ -3,7 +3,7 @@ name: Build TempLearn Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, templearn-openmeteo-v0.8.0]
+    branches: [main, master, templearn-openmeteo-v0.8.0, templearn-free-tier-incremental-cloud]
   pull_request:
     branches: [main, master, templearn-openmeteo-v0.8.0]
 
