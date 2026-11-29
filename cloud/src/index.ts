@@ -16,7 +16,7 @@ const HOURLY_FIELDS = [
   "weather_code", "cloud_cover", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high",
   "pressure_msl", "wind_speed_10m", "wind_gusts_10m", "shortwave_radiation"
 ];
-const MODEL_VERSION = "templearn-cloud-62-v2";
+const MODEL_VERSION = "templearn-cloud-62-v3-staged";
 const HOUR = 3600;
 const MAX_EXAMPLES = 4000;
 
@@ -155,7 +155,12 @@ async function ensureSchema(env: Env): Promise<void> {
     ["training_start_sec", "INTEGER NOT NULL DEFAULT 0"],
     ["training_end_sec", "INTEGER NOT NULL DEFAULT 0"],
     ["trained_location_count", "INTEGER NOT NULL DEFAULT 1"],
-    ["last_trained_through_sec", "INTEGER NOT NULL DEFAULT 0"]
+    ["last_trained_through_sec", "INTEGER NOT NULL DEFAULT 0"],
+    ["training_run_id", "TEXT"],
+    ["dataset_fingerprint", "TEXT"],
+    ["model_fingerprint", "TEXT"],
+    ["trained_presentations", "INTEGER NOT NULL DEFAULT 0"],
+    ["epochs_completed", "INTEGER NOT NULL DEFAULT 0"]
   ]) await ensureColumn(env, "cloud_model_state", column, declaration);
 
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_observations (
@@ -166,6 +171,10 @@ async function ensureSchema(env: Env): Promise<void> {
     PRIMARY KEY(location_id,timestamp_sec)
   )`).run();
   await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_cloud_observations_time ON cloud_observations(location_id,timestamp_sec)").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_observation_counts (
+    location_id TEXT PRIMARY KEY NOT NULL,
+    observation_count INTEGER NOT NULL DEFAULT 0
+  )`).run();
 
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_verified_forecasts (
     forecast_id INTEGER PRIMARY KEY,
@@ -228,6 +237,90 @@ async function ensureSchema(env: Env): Promise<void> {
     timezone TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_training_state (
+    location_id TEXT PRIMARY KEY NOT NULL,
+    phase TEXT NOT NULL,
+    cursor_sec INTEGER NOT NULL DEFAULT 0,
+    row_index INTEGER NOT NULL DEFAULT 0,
+    stride INTEGER NOT NULL DEFAULT 4,
+    source_end_sec INTEGER NOT NULL DEFAULT 0,
+    observation_start_sec INTEGER NOT NULL DEFAULT 0,
+    carry_json TEXT NOT NULL DEFAULT '[]',
+    prepared_count INTEGER NOT NULL DEFAULT 0,
+    target_sum REAL NOT NULL DEFAULT 0,
+    epoch INTEGER NOT NULL DEFAULT 0,
+    example_offset INTEGER NOT NULL DEFAULT 0,
+    weights_json TEXT,
+    validation_abs_sum REAL NOT NULL DEFAULT 0,
+    validation_error_sum REAL NOT NULL DEFAULT 0,
+    validation_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_training_examples (
+    location_id TEXT NOT NULL,
+    example_index INTEGER NOT NULL,
+    target_timestamp_sec INTEGER NOT NULL,
+    features_json TEXT NOT NULL,
+    target_normalized REAL NOT NULL,
+    actual_c REAL NOT NULL,
+    PRIMARY KEY(location_id,example_index),
+    UNIQUE(location_id,target_timestamp_sec)
+  )`).run();
+
+  for (const [column, declaration] of [
+    ["run_id", "TEXT"],
+    ["dataset_hash", "TEXT NOT NULL DEFAULT ''"],
+    ["trained_presentations", "INTEGER NOT NULL DEFAULT 0"]
+  ]) await ensureColumn(env, "cloud_training_state", column, declaration);
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_training_runs (
+    run_id TEXT PRIMARY KEY NOT NULL,
+    location_id TEXT NOT NULL,
+    model_version TEXT NOT NULL,
+    status TEXT NOT NULL,
+    snapshot_start_sec INTEGER NOT NULL,
+    snapshot_end_sec INTEGER NOT NULL,
+    source_observation_count INTEGER NOT NULL,
+    sampling_stride INTEGER NOT NULL,
+    prepared_examples INTEGER NOT NULL DEFAULT 0,
+    training_examples INTEGER NOT NULL DEFAULT 0,
+    validation_examples INTEGER NOT NULL DEFAULT 0,
+    epochs_required INTEGER NOT NULL,
+    epochs_completed INTEGER NOT NULL DEFAULT 0,
+    trained_presentations INTEGER NOT NULL DEFAULT 0,
+    dataset_fingerprint TEXT,
+    model_fingerprint TEXT,
+    validation_mae_c REAL,
+    validation_bias_c REAL,
+    started_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT
+  )`).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_cloud_training_runs_location ON cloud_training_runs(location_id,started_at)").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_job_leases (
+    location_id TEXT PRIMARY KEY NOT NULL,
+    owner TEXT NOT NULL,
+    lease_until_sec INTEGER NOT NULL,
+    generation INTEGER NOT NULL DEFAULT 1
+  )`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_online_learning_log (
+    location_id TEXT NOT NULL,
+    from_timestamp_sec INTEGER NOT NULL,
+    to_timestamp_sec INTEGER NOT NULL,
+    observations_processed INTEGER NOT NULL,
+    examples_learned INTEGER NOT NULL,
+    model_version TEXT NOT NULL,
+    before_model_fingerprint TEXT NOT NULL,
+    after_model_fingerprint TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(location_id,from_timestamp_sec),
+    CHECK(to_timestamp_sec > from_timestamp_sec)
+  )`).run();
+  await ensureColumn(env, "cloud_training_examples", "run_id", "TEXT");
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_recovery_state (
+    location_id TEXT PRIMARY KEY NOT NULL,
+    cursor_sec INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  )`).run();
 }
 
 async function getLocation(env: Env, locationId: string): Promise<{ context: ModelContext; timezone: string }> {
@@ -250,7 +343,29 @@ async function bootstrapState(env: Env, locationId: string): Promise<DbRow | nul
     .bind(locationId).first<DbRow>();
 }
 
+async function getObservationCount(env: Env, locationId: string): Promise<number> {
+  const cached = await env.DB.prepare(
+    "SELECT observation_count FROM cloud_observation_counts WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  if (cached) return Number(cached.observation_count || 0);
+
+  // Seed the counter once for databases created before this optimisation.
+  const result = await env.DB.prepare(
+    "SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  const count = Number(result?.count || 0);
+  await env.DB.prepare(`INSERT OR IGNORE INTO cloud_observation_counts(location_id,observation_count)
+    VALUES(?,?)`).bind(locationId,count).run();
+  const seeded = await env.DB.prepare(
+    "SELECT observation_count FROM cloud_observation_counts WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  return Number(seeded?.observation_count ?? count);
+}
+
 async function insertObservations(env: Env, locationId: string, observations: Observation[]): Promise<number> {
+  if (!observations.length) return 0;
+  // Seed once before any writes so a legacy database's existing rows are included.
+  await getObservationCount(env,locationId);
   let inserted = 0;
   const statements = observations.map(row => env.DB.prepare(
     "INSERT OR IGNORE INTO cloud_observations (location_id,timestamp_sec,temperature_c,payload_json) VALUES (?,?,?,?)"
@@ -259,6 +374,10 @@ async function insertObservations(env: Env, locationId: string, observations: Ob
   for (let offset = 0; offset < statements.length; offset += 100) {
     const results = await env.DB.batch(statements.slice(offset, offset + 100));
     for (const result of results) inserted += Number(result.meta?.changes || 0);
+  }
+  if (inserted > 0) {
+    await env.DB.prepare(`UPDATE cloud_observation_counts SET observation_count=observation_count+?
+      WHERE location_id=?`).bind(inserted,locationId).run();
   }
   return inserted;
 }
@@ -324,6 +443,110 @@ async function fetchPastObservations(env: Env, locationId: string, issuedSec: nu
   if (rows.length < 3) throw new Error("Fewer than three completed hourly readings were returned by Open-Meteo");
   const inserted = await insertObservations(env, locationId, rows);
   return { rows, inserted };
+}
+
+
+function localDateString(timestampSec: number, timezone: string): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: timezone, year: "numeric", month: "2-digit", day: "2-digit"
+  }).formatToParts(new Date(timestampSec * 1000));
+  const values = Object.fromEntries(parts.filter(x => x.type !== "literal").map(x => [x.type, x.value])) as Record<string,string>;
+  return values.year + "-" + values.month + "-" + values.day;
+}
+
+/**
+ * Recover the older part of a trailing outage using Open-Meteo's Historical
+ * Weather API. The cursor advances in bounded seven-day windows and is stored
+ * in D1, so an interruption never restarts the full gap.
+ */
+async function recoverOlderGap(
+  env: Env, locationId: string, nowSec: number
+): Promise<{ inserted: number; fromSec: number; toSec: number; complete: boolean }> {
+  const location = await getLocation(env,locationId);
+  const cutoffSec = localHourFloorTimestampSec(nowSec,location.timezone) - 96 * HOUR;
+  let recovery = await env.DB.prepare(
+    "SELECT cursor_sec FROM cloud_recovery_state WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  if (!recovery) {
+    const latest = await env.DB.prepare(
+      "SELECT MAX(timestamp_sec) AS latest FROM cloud_observations WHERE location_id=?"
+    ).bind(locationId).first<DbRow>();
+    const initialCursor = Number(latest?.latest || 0);
+    await env.DB.prepare(`INSERT OR IGNORE INTO cloud_recovery_state(location_id,cursor_sec,updated_at)
+      VALUES(?,?,?)`).bind(locationId,initialCursor,new Date().toISOString()).run();
+    recovery = {cursor_sec:initialCursor};
+  }
+  let cursorSec = Number(recovery.cursor_sec || 0);
+  // The normal 96-hour feed may already have filled the next boundary hour
+  // since the previous recovery run. Skip over that known-good overlap instead
+  // of repeatedly requesting it from the archive endpoint.
+  const knownThrough = await env.DB.prepare(`SELECT MAX(timestamp_sec) AS latest
+    FROM cloud_observations WHERE location_id=? AND timestamp_sec<=?`)
+    .bind(locationId,cutoffSec).first<DbRow>();
+  const knownTimestamp = Number(knownThrough?.latest || 0);
+  if (knownTimestamp > cursorSec) {
+    cursorSec = knownTimestamp;
+    await env.DB.prepare("UPDATE cloud_recovery_state SET cursor_sec=?,updated_at=? WHERE location_id=?")
+      .bind(cursorSec,new Date().toISOString(),locationId).run();
+  }
+  if (!cursorSec || cursorSec >= cutoffSec) {
+    return {inserted:0,fromSec:cursorSec,toSec:cursorSec,complete:true};
+  }
+
+  const fromSec = cursorSec + HOUR;
+  const toSec = Math.min(fromSec + 6 * 24 * HOUR,cutoffSec);
+  const params = new URLSearchParams({
+    latitude:String(location.context.latitude ?? env.LATITUDE),
+    longitude:String(location.context.longitude ?? env.LONGITUDE),
+    start_date:localDateString(fromSec,location.timezone),
+    end_date:localDateString(toSec,location.timezone),
+    hourly:HOURLY_FIELDS.join(","),
+    timezone:location.timezone,
+    timeformat:"unixtime",
+    temperature_unit:"celsius",
+    wind_speed_unit:"kmh",
+    precipitation_unit:"mm"
+  });
+  const response = await fetch("https://archive-api.open-meteo.com/v1/archive?" + params.toString(),{
+    headers:{accept:"application/json","user-agent":"TempLearn-Cloud/3.0"}
+  });
+  if (!response.ok) throw new Error("Open-Meteo archive recovery failed: HTTP " + response.status);
+  const payload = await response.json() as {hourly?:Record<string,unknown>};
+  const hourly = payload.hourly;
+  if (!hourly || !Array.isArray(hourly.time)) {
+    throw new Error("Open-Meteo archive response has no hourly history");
+  }
+
+  const times = hourly.time as unknown[];
+  const rows: Observation[] = [];
+  for (let index=0; index<times.length; index++) {
+    const timestampSec = finiteNumber(times[index]);
+    const temperatureC = readApiValue(hourly,"temperature_2m",index);
+    if (timestampSec === null || timestampSec <= cursorSec || timestampSec > toSec ||
+        timestampSec >= cutoffSec || temperatureC === null) continue;
+    rows.push({
+      timestampSec,temperatureC,
+      humidityPct:readApiValue(hourly,"relative_humidity_2m",index),
+      dewPointC:readApiValue(hourly,"dew_point_2m",index),
+      precipitationMm:readApiValue(hourly,"precipitation",index),
+      rainMm:readApiValue(hourly,"rain",index),
+      snowfallCm:readApiValue(hourly,"snowfall",index),
+      weatherCode:readApiValue(hourly,"weather_code",index),
+      cloudCoverPct:readApiValue(hourly,"cloud_cover",index),
+      cloudLowPct:readApiValue(hourly,"cloud_cover_low",index),
+      cloudMidPct:readApiValue(hourly,"cloud_cover_mid",index),
+      cloudHighPct:readApiValue(hourly,"cloud_cover_high",index),
+      pressureHpa:readApiValue(hourly,"pressure_msl",index),
+      windSpeedKmh:readApiValue(hourly,"wind_speed_10m",index),
+      windGustKmh:readApiValue(hourly,"wind_gusts_10m",index),
+      solarRadiationWm2:readApiValue(hourly,"shortwave_radiation",index)
+    });
+  }
+  const inserted = rows.length ? await insertObservations(env,locationId,rows) : 0;
+  // Advance even when the provider has no value for part of the requested range.
+  await env.DB.prepare(`UPDATE cloud_recovery_state SET cursor_sec=?,updated_at=? WHERE location_id=?`)
+    .bind(toSec,new Date().toISOString(),locationId).run();
+  return {inserted,fromSec,toSec,complete:toSec>=cutoffSec};
 }
 
 async function loadTrainingExamples(
@@ -421,16 +644,32 @@ async function loadModel(env: Env, locationId: string): Promise<{ model: Learned
   };
 }
 
+interface ModelSaveAudit {
+  runId?: string;
+  datasetFingerprint?: string;
+  modelFingerprint?: string;
+  trainedPresentations?: number;
+  epochsCompleted?: number;
+  extraStatements?: D1PreparedStatement[];
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+
 async function saveTrainedModel(
   env: Env, modelId: string, model: LearnedModel,
-  location: { context: ModelContext; timezone: string }, lastTrainedThroughSec: number
+  location: { context: ModelContext; timezone: string }, lastTrainedThroughSec: number,
+  audit: ModelSaveAudit = {}
 ): Promise<void> {
   const latest = modelId === SHARED_MODEL_KEY ? [] : await latestObservations(env,modelId,3);
-  await env.DB.prepare(`INSERT INTO cloud_model_state
+  const modelWrite = env.DB.prepare(`INSERT INTO cloud_model_state
     (location_id,weights_json,observations_json,feedback_json,context_json,timezone,model_version,updated_at,
      training_examples,validation_mae_c,validation_bias_c,validation_examples,trained_at_sec,
-     training_start_sec,training_end_sec,trained_location_count,last_trained_through_sec)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     training_start_sec,training_end_sec,trained_location_count,last_trained_through_sec,
+     training_run_id,dataset_fingerprint,model_fingerprint,trained_presentations,epochs_completed)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(location_id) DO UPDATE SET
      weights_json=excluded.weights_json,observations_json=excluded.observations_json,feedback_json='[]',
      context_json=excluded.context_json,timezone=excluded.timezone,model_version=excluded.model_version,
@@ -438,11 +677,21 @@ async function saveTrainedModel(
      validation_mae_c=excluded.validation_mae_c,validation_bias_c=excluded.validation_bias_c,
      validation_examples=excluded.validation_examples,trained_at_sec=excluded.trained_at_sec,
      training_start_sec=excluded.training_start_sec,training_end_sec=excluded.training_end_sec,
-     trained_location_count=excluded.trained_location_count,last_trained_through_sec=excluded.last_trained_through_sec`)
+     trained_location_count=excluded.trained_location_count,last_trained_through_sec=excluded.last_trained_through_sec,
+     training_run_id=COALESCE(excluded.training_run_id,cloud_model_state.training_run_id),
+     dataset_fingerprint=COALESCE(excluded.dataset_fingerprint,cloud_model_state.dataset_fingerprint),
+     model_fingerprint=COALESCE(excluded.model_fingerprint,cloud_model_state.model_fingerprint),
+     trained_presentations=COALESCE(excluded.trained_presentations,cloud_model_state.trained_presentations),
+     epochs_completed=COALESCE(excluded.epochs_completed,cloud_model_state.epochs_completed)`)
     .bind(modelId,JSON.stringify(model.weights),JSON.stringify(latest),JSON.stringify([]),JSON.stringify(location.context),
       location.timezone,MODEL_VERSION,new Date().toISOString(),model.trainingExamples,model.validationMaeC,
       model.validationBiasC,model.validationExamples,model.trainedAtSec,model.trainingStartSec,
-      model.trainingEndSec,model.trainedLocationCount,lastTrainedThroughSec).run();
+      model.trainingEndSec,model.trainedLocationCount,lastTrainedThroughSec,audit.runId ?? null,
+      audit.datasetFingerprint ?? null,audit.modelFingerprint ?? null,audit.trainedPresentations ?? null,
+      audit.epochsCompleted ?? null);
+  // D1 batches are atomic: the model and its completion/online-learning ledger
+  // either move forward together or remain at the preceding checkpoint.
+  await env.DB.batch([modelWrite,...(audit.extraStatements || [])]);
 }
 
 const SHARED_MODEL_KEY = "__templearn_shared_weather_model__";
@@ -513,6 +762,442 @@ async function trainModel(env: Env, locationId: string, beforeTimestampSec?: num
   return model;
 }
 
+
+const PREPARE_ROWS_PER_STEP = 256;
+const PREPARE_EXAMPLES_PER_STEP = 4;
+const TRAIN_BATCH_SIZE = 64;
+const TRAINING_EPOCHS = 8;
+const TRAINING_LEARNING_RATE = 0.005;
+const ONLINE_LEARNING_RATE = 0.0008;
+
+async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
+  const model = await loadModel(env,locationId);
+  if (model?.modelVersion === MODEL_VERSION) return;
+  if (!model) {
+    // Until the historical trainer finishes its first pass, seed a transparent
+    // persistence baseline so the service can still issue a forecast.
+    const recent = await latestObservations(env,locationId,3);
+    if (recent.length === 3 && recent[1].timestampSec-recent[0].timestampSec===HOUR &&
+        recent[2].timestampSec-recent[1].timestampSec===HOUR) {
+      const location = await getLocation(env,locationId);
+      const weights = Array<number>(62).fill(0);
+      weights[0] = (recent[2].temperatureC-20)/10;
+      const trainedAtSec = Math.floor(Date.now()/1000);
+      await env.DB.prepare(`INSERT OR IGNORE INTO cloud_model_state
+        (location_id,weights_json,observations_json,feedback_json,context_json,timezone,model_version,updated_at,
+         training_examples,validation_mae_c,validation_bias_c,validation_examples,trained_at_sec,
+         training_start_sec,training_end_sec,trained_location_count,last_trained_through_sec)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .bind(locationId,JSON.stringify(weights),JSON.stringify(recent),JSON.stringify([]),
+          JSON.stringify(location.context),location.timezone,MODEL_VERSION+"-bootstrap",
+          new Date().toISOString(),0,null,null,0,trainedAtSec,recent[0].timestampSec,
+          recent[2].timestampSec,1,recent[2].timestampSec).run();
+    }
+  }
+  const existing = await env.DB.prepare(
+    "SELECT phase,run_id FROM cloud_training_state WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  if (existing && String(existing.phase) !== "READY" && String(existing.phase) !== "WAITING_DATA" &&
+      String(existing.run_id || "")) return;
+
+  // Do not snapshot the training set until the historical outage backfill has
+  // reached the recent 96-hour live-feed boundary. Otherwise a small archive
+  // could be fully prepared before later backfill pages are inserted.
+  const location = await getLocation(env,locationId);
+  const recovery = await env.DB.prepare(
+    "SELECT cursor_sec FROM cloud_recovery_state WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  const recoveryCutoffSec = localHourFloorTimestampSec(
+    Math.floor(Date.now()/1000),location.timezone
+  ) - 96 * HOUR;
+  if (!recovery || Number(recovery.cursor_sec || 0) < recoveryCutoffSec) return;
+
+  const count = await getObservationCount(env,locationId);
+  const summary = await env.DB.prepare(`SELECT MIN(timestamp_sec) AS first_ts,
+    MAX(timestamp_sec) AS last_ts FROM cloud_observations WHERE location_id=?`)
+    .bind(locationId).first<DbRow>();
+  if (count < 32) return;
+
+  const stride = Math.max(4,Math.ceil(count / 4000));
+  const runId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  const snapshotStartSec = Number(summary?.first_ts || 0);
+  const snapshotEndSec = Number(summary?.last_ts || 0);
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM cloud_training_examples WHERE location_id=?").bind(locationId),
+    env.DB.prepare(`UPDATE cloud_training_runs SET status='SUPERSEDED',updated_at=?
+      WHERE location_id=? AND status NOT IN ('COMPLETE','SUPERSEDED')`).bind(now,locationId),
+    env.DB.prepare(`INSERT INTO cloud_training_runs
+      (run_id,location_id,model_version,status,snapshot_start_sec,snapshot_end_sec,
+       source_observation_count,sampling_stride,prepared_examples,training_examples,validation_examples,
+       epochs_required,epochs_completed,trained_presentations,started_at,updated_at)
+      VALUES(?,?,?,'PREPARING',?,?,?,?,0,0,0,?,0,0,?,?)`)
+      .bind(runId,locationId,MODEL_VERSION,snapshotStartSec,snapshotEndSec,count,stride,TRAINING_EPOCHS,now,now),
+    env.DB.prepare(`INSERT INTO cloud_training_state
+      (location_id,phase,cursor_sec,row_index,stride,source_end_sec,observation_start_sec,carry_json,
+       prepared_count,target_sum,epoch,example_offset,weights_json,validation_abs_sum,
+       validation_error_sum,validation_count,run_id,dataset_hash,trained_presentations,updated_at)
+      VALUES(?, 'PREPARE',0,0,?,?,?,'[]',0,0,0,0,NULL,0,0,0,?,'',0,?)
+      ON CONFLICT(location_id) DO UPDATE SET
+        phase='PREPARE',cursor_sec=0,row_index=0,stride=excluded.stride,
+        source_end_sec=excluded.source_end_sec,observation_start_sec=excluded.observation_start_sec,
+        carry_json='[]',prepared_count=0,target_sum=0,epoch=0,example_offset=0,
+        weights_json=NULL,validation_abs_sum=0,validation_error_sum=0,validation_count=0,
+        run_id=excluded.run_id,dataset_hash='',trained_presentations=0,updated_at=excluded.updated_at`)
+      .bind(locationId,stride,snapshotEndSec,snapshotStartSec,runId,now)
+  ]);
+}
+
+async function trainingStatus(env: Env, locationId: string): Promise<Record<string,unknown> | null> {
+  const row = await env.DB.prepare(`SELECT s.phase,s.row_index,s.stride,s.source_end_sec,s.prepared_count,
+    s.epoch,s.example_offset,s.trained_presentations,s.dataset_hash,s.updated_at,s.run_id,
+    r.status AS run_status,r.snapshot_start_sec,r.snapshot_end_sec,r.source_observation_count,
+    r.training_examples,r.validation_examples,r.epochs_required,r.epochs_completed,r.dataset_fingerprint,
+    r.model_fingerprint,r.validation_mae_c,r.validation_bias_c,r.started_at,r.completed_at
+    FROM cloud_training_state s LEFT JOIN cloud_training_runs r ON r.run_id=s.run_id
+    WHERE s.location_id=?`).bind(locationId).first<DbRow>();
+  if (!row) return null;
+  const online = await env.DB.prepare(`SELECT COUNT(*) AS batches,MAX(to_timestamp_sec) AS through_sec,
+    SUM(observations_processed) AS observations_processed,SUM(examples_learned) AS examples_learned
+    FROM cloud_online_learning_log WHERE location_id=?`).bind(locationId).first<DbRow>();
+  const currentModel = await env.DB.prepare(
+    "SELECT model_fingerprint,training_run_id FROM cloud_model_state WHERE location_id=?"
+  ).bind(locationId).first<DbRow>();
+  return {
+    phase:String(row.phase),runId:row.run_id==null?null:String(row.run_id),
+    runStatus:row.run_status==null?null:String(row.run_status),
+    processedObservations:Number(row.row_index || 0),sourceObservationCount:Number(row.source_observation_count || 0),
+    snapshotStartTimestampSec:Number(row.snapshot_start_sec || 0),
+    snapshotEndTimestampSec:Number(row.snapshot_end_sec || row.source_end_sec || 0),
+    samplingStride:Number(row.stride || 4),preparedExamples:Number(row.prepared_count || 0),
+    trainingExamples:Number(row.training_examples || 0),validationExamples:Number(row.validation_examples || 0),
+    epoch:Number(row.epoch || 0),epochsRequired:Number(row.epochs_required || TRAINING_EPOCHS),
+    epochsCompleted:Number(row.epochs_completed ?? row.epoch ?? 0),
+    trainedExamplePresentations:Number(row.trained_presentations || 0),
+    datasetFingerprint:String(row.dataset_fingerprint || row.dataset_hash || ""),
+    modelFingerprint:row.model_fingerprint==null?null:String(row.model_fingerprint),
+    currentModelFingerprint:currentModel?.model_fingerprint==null?null:String(currentModel.model_fingerprint),
+    modelTrainingRunId:currentModel?.training_run_id==null?null:String(currentModel.training_run_id),
+    validationMaeC:row.validation_mae_c==null?null:Number(row.validation_mae_c),
+    validationBiasC:row.validation_bias_c==null?null:Number(row.validation_bias_c),
+    startedAt:row.started_at==null?null:String(row.started_at),
+    completedAt:row.completed_at==null?null:String(row.completed_at),
+    onlineLearning:{batches:Number(online?.batches||0),throughTimestampSec:Number(online?.through_sec||0),
+      observationsProcessed:Number(online?.observations_processed||0),examplesLearned:Number(online?.examples_learned||0)},
+    updatedAt:String(row.updated_at || "")
+  };
+}
+
+function dotFeatures(weights: number[], features: number[]): number {
+  let sum = 0;
+  for (let index=0; index<62; index++) sum += weights[index] * features[index];
+  return sum;
+}
+
+async function processTrainingStepLocked(env: Env, locationId: string): Promise<void> {
+  await ensureTrainingJob(env,locationId);
+  const state = await env.DB.prepare("SELECT * FROM cloud_training_state WHERE location_id=?")
+    .bind(locationId).first<DbRow>();
+  if (!state) return;
+  const phase = String(state.phase);
+  if (phase === "WAITING_DATA") return;
+  if (phase === "READY") {
+    await applyOnlineLearning(env,locationId,Math.floor(Date.now()/1000));
+    return;
+  }
+  const runId = String(state.run_id || "");
+  if (!runId) return;
+  const location = await getLocation(env,locationId);
+
+  if (phase === "PREPARE") {
+    const cursorSec = Number(state.cursor_sec || 0);
+    const sourceEndSec = Number(state.source_end_sec || 0);
+    const stride = Number(state.stride || 4);
+    const pageLimit = Math.min(PREPARE_ROWS_PER_STEP,Math.max(4,stride*PREPARE_EXAMPLES_PER_STEP));
+    const result = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
+      WHERE location_id=? AND timestamp_sec>? AND timestamp_sec<=?
+      ORDER BY timestamp_sec ASC LIMIT ?`)
+      .bind(locationId,cursorSec,sourceEndSec,pageLimit).all<DbRow>();
+    const rows = result.results || [];
+    let window: Array<{timestampSec:number;observation:Observation|null}> = [];
+    try { window = JSON.parse(String(state.carry_json || "[]")); } catch { window = []; }
+    let rowIndex = Number(state.row_index || 0);
+    let preparedCount = Number(state.prepared_count || 0);
+    let targetSum = Number(state.target_sum || 0);
+    let datasetHash = String(state.dataset_hash || "");
+    let nextCursor = cursorSec;
+    let consumedRows = 0;
+    const inserts: D1PreparedStatement[] = [];
+    for (const row of rows) {
+      if (inserts.length >= PREPARE_EXAMPLES_PER_STEP) break;
+      consumedRows++;
+      const timestampSec = Number(row.timestamp_sec);
+      const observation = parsePayload(row.payload_json);
+      window.push({timestampSec,observation});
+      if (window.length > 4) window.shift();
+      rowIndex++;
+      nextCursor = timestampSec;
+      if ((rowIndex - 1) % stride !== 3 || window.length !== 4) continue;
+      const complete = window.map(item=>item.observation)
+        .filter((item): item is Observation => item !== null);
+      if (complete.length !== 4) continue;
+      if (complete.some((item,index)=>index>0&&item.timestampSec-complete[index-1].timestampSec!==HOUR)) continue;
+      const target = complete[3];
+      const features = makeFeatures(target.timestampSec,[complete[2],complete[1],complete[0]],
+        location.timezone,location.context);
+      const normalized = (target.temperatureC-20)/10;
+      const featuresJson = JSON.stringify(features);
+      const sampleRecord = JSON.stringify({targetTimestampSec:target.timestampSec,features,
+        targetNormalized:normalized,actualC:target.temperatureC});
+      datasetHash = await sha256Hex(datasetHash + "\n" + sampleRecord);
+      inserts.push(env.DB.prepare(`INSERT OR IGNORE INTO cloud_training_examples
+        (location_id,run_id,example_index,target_timestamp_sec,features_json,target_normalized,actual_c)
+        VALUES(?,?,?,?,?,?,?)`).bind(locationId,runId,preparedCount,target.timestampSec,
+          featuresJson,normalized,target.temperatureC));
+      preparedCount++;
+      targetSum += normalized;
+    }
+    let nextPhase = phase;
+    let weightsJson = state.weights_json == null ? null : String(state.weights_json);
+    // The loop may stop at the four-example budget before consuming a short
+    // final page. Only mark preparation complete after every fetched row was read.
+    if (rows.length < pageLimit && consumedRows === rows.length) {
+      if (preparedCount < 8) {
+        nextPhase = "WAITING_DATA";
+      } else {
+        nextPhase = "TRAIN";
+        const initialWeights = Array<number>(62).fill(0);
+        initialWeights[0] = targetSum / preparedCount;
+        weightsJson = JSON.stringify(initialWeights);
+      }
+    }
+    const now = new Date().toISOString();
+    const trainCount = preparedCount >= 2
+      ? Math.min(Math.max(Math.floor(preparedCount*0.8),1),preparedCount-1) : 0;
+    const validationCount = Math.max(0,preparedCount-trainCount);
+    // Samples, the resumable cursor and the rolling SHA-256 manifest are committed
+    // together. A retried invocation cannot skip or double-count a sample.
+    const checkpoint = env.DB.prepare(`UPDATE cloud_training_state SET phase=?,cursor_sec=?,row_index=?,
+      carry_json=?,prepared_count=?,target_sum=?,weights_json=?,dataset_hash=?,updated_at=?
+      WHERE location_id=? AND run_id=?`)
+      .bind(nextPhase,nextCursor,rowIndex,JSON.stringify(window.slice(-3)),preparedCount,targetSum,
+        weightsJson,datasetHash,now,locationId,runId);
+    const audit = env.DB.prepare(`UPDATE cloud_training_runs SET status=?,prepared_examples=?,
+      training_examples=?,validation_examples=?,dataset_fingerprint=?,updated_at=? WHERE run_id=?`)
+      .bind(nextPhase==="TRAIN"?"TRAINING":nextPhase==="WAITING_DATA"?"WAITING_DATA":"PREPARING",
+        preparedCount,trainCount,validationCount,datasetHash,now,runId);
+    await env.DB.batch([...inserts,checkpoint,audit]);
+    return;
+  }
+
+  const preparedCount = Number(state.prepared_count || 0);
+  const trainingCount = Math.min(Math.max(Math.floor(preparedCount*0.8),1),preparedCount-1);
+  let weights: number[];
+  try { weights = JSON.parse(String(state.weights_json || "[]")); } catch { return; }
+  if (!Array.isArray(weights) || weights.length !== 62) return;
+  let offset = Number(state.example_offset || 0);
+
+  if (phase === "TRAIN") {
+    const result = await env.DB.prepare(`SELECT features_json,target_normalized FROM cloud_training_examples
+      WHERE location_id=? AND run_id=? AND example_index>=? AND example_index<?
+      ORDER BY example_index ASC LIMIT ?`)
+      .bind(locationId,runId,offset,trainingCount,TRAIN_BATCH_SIZE).all<DbRow>();
+    const rows = result.results || [];
+    if (!rows.length) {
+      const nextEpoch = Number(state.epoch || 0)+1;
+      const nextPhase = nextEpoch>=TRAINING_EPOCHS?"VALIDATE":"TRAIN";
+      const now = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE cloud_training_state SET phase=?,epoch=?,example_offset=0,updated_at=?
+          WHERE location_id=? AND run_id=?`).bind(nextPhase,nextEpoch,now,locationId,runId),
+        env.DB.prepare(`UPDATE cloud_training_runs SET status=?,epochs_completed=?,updated_at=? WHERE run_id=?`)
+          .bind(nextPhase==="VALIDATE"?"VALIDATING":"TRAINING",nextEpoch,now,runId)
+      ]);
+      return;
+    }
+    const gradient = Array<number>(62).fill(0);
+    let valid = 0;
+    for (const row of rows) {
+      let features: number[];
+      try { features = JSON.parse(String(row.features_json)); } catch { continue; }
+      if (!Array.isArray(features) || features.length !== 62) continue;
+      const error = dotFeatures(weights,features)-Number(row.target_normalized);
+      for (let index=0;index<62;index++) gradient[index] += 2*error*features[index];
+      valid++;
+    }
+    if (valid) {
+      for (let index=0;index<62;index++) {
+        const regularization = index===0 ? 0 : 2*0.012*weights[index];
+        weights[index] -= TRAINING_LEARNING_RATE*(gradient[index]/valid+regularization);
+      }
+    }
+    offset += rows.length;
+    const trainedPresentations = Number(state.trained_presentations || 0)+valid;
+    const now = new Date().toISOString();
+    const completedBatch = offset>=trainingCount;
+    const nextEpoch = Number(state.epoch || 0)+(completedBatch?1:0);
+    const nextPhase = completedBatch
+      ? (nextEpoch>=TRAINING_EPOCHS?"VALIDATE":"TRAIN") : "TRAIN";
+    const nextOffset = completedBatch ? (nextPhase==="VALIDATE"?trainingCount:0) : offset;
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE cloud_training_state SET phase=?,epoch=?,example_offset=?,weights_json=?,
+        trained_presentations=?,updated_at=? WHERE location_id=? AND run_id=?`)
+        .bind(nextPhase,nextEpoch,nextOffset,JSON.stringify(weights),trainedPresentations,now,locationId,runId),
+      env.DB.prepare(`UPDATE cloud_training_runs SET status=?,epochs_completed=?,trained_presentations=?,updated_at=?
+        WHERE run_id=?`).bind(nextPhase==="VALIDATE"?"VALIDATING":"TRAINING",nextEpoch,trainedPresentations,now,runId)
+    ]);
+    return;
+  }
+
+  if (phase === "VALIDATE") {
+    const result = await env.DB.prepare(`SELECT features_json,actual_c FROM cloud_training_examples
+      WHERE location_id=? AND run_id=? AND example_index>=? ORDER BY example_index ASC LIMIT ?`)
+      .bind(locationId,runId,offset,TRAIN_BATCH_SIZE).all<DbRow>();
+    const rows = result.results || [];
+    let absSum = Number(state.validation_abs_sum || 0);
+    let errorSum = Number(state.validation_error_sum || 0);
+    let count = Number(state.validation_count || 0);
+    for (const row of rows) {
+      let features: number[];
+      try { features = JSON.parse(String(row.features_json)); } catch { continue; }
+      if (!Array.isArray(features) || features.length !== 62) continue;
+      const predictedC = dotFeatures(weights,features)*10+20;
+      const error = predictedC-Number(row.actual_c);
+      absSum += Math.abs(error);
+      errorSum += error;
+      count++;
+    }
+    offset += rows.length;
+    const now = new Date().toISOString();
+    const finished = !rows.length || offset>=preparedCount;
+    const checkpoint = finished
+      ? env.DB.prepare(`UPDATE cloud_training_state SET phase='FINALIZE',weights_json=?,
+          validation_abs_sum=?,validation_error_sum=?,validation_count=?,updated_at=?
+          WHERE location_id=? AND run_id=?`)
+          .bind(JSON.stringify(weights),absSum,errorSum,count,now,locationId,runId)
+      : env.DB.prepare(`UPDATE cloud_training_state SET example_offset=?,validation_abs_sum=?,
+          validation_error_sum=?,validation_count=?,updated_at=? WHERE location_id=? AND run_id=?`)
+          .bind(offset,absSum,errorSum,count,now,locationId,runId);
+    const audit = env.DB.prepare(`UPDATE cloud_training_runs SET status=?,validation_examples=?,
+      validation_mae_c=?,validation_bias_c=?,updated_at=? WHERE run_id=?`)
+      .bind(finished?"FINALIZING":"VALIDATING",count,count?absSum/count:null,
+        count?errorSum/count:null,now,runId);
+    await env.DB.batch([checkpoint,audit]);
+    return;
+  }
+
+  if (phase === "FINALIZE") {
+    const count = Number(state.validation_count || 0);
+    const model: LearnedModel = {
+      weights,trainingExamples:preparedCount,
+      validationMaeC:count?Number(state.validation_abs_sum || 0)/count:Number.NaN,
+      validationBiasC:count?Number(state.validation_error_sum || 0)/count:Number.NaN,
+      validationExamples:count,
+      trainedAtSec:Math.floor(Date.now()/1000),
+      trainingStartSec:Number(state.observation_start_sec || 0),
+      trainingEndSec:Number(state.source_end_sec || 0),
+      trainedLocationCount:1,trainingPriorWeights:null
+    };
+    const datasetFingerprint = String(state.dataset_hash || "");
+    const modelFingerprint = await sha256Hex(JSON.stringify(weights));
+    const completedAt = new Date().toISOString();
+    // Model, completed-run proof and READY checkpoint commit atomically.
+    await saveTrainedModel(env,locationId,model,location,Number(state.source_end_sec || 0),{
+      runId,datasetFingerprint,modelFingerprint,
+      trainedPresentations:Number(state.trained_presentations || 0),
+      epochsCompleted:Number(state.epoch || 0),
+      extraStatements:[
+        env.DB.prepare(`UPDATE cloud_training_runs SET status='COMPLETE',prepared_examples=?,
+          training_examples=?,validation_examples=?,epochs_completed=?,trained_presentations=?,
+          dataset_fingerprint=?,model_fingerprint=?,validation_mae_c=?,validation_bias_c=?,
+          completed_at=?,updated_at=? WHERE run_id=?`)
+          .bind(preparedCount,trainingCount,count,Number(state.epoch || 0),
+            Number(state.trained_presentations || 0),datasetFingerprint,modelFingerprint,
+            model.validationMaeC,model.validationBiasC,completedAt,completedAt,runId),
+        env.DB.prepare(`UPDATE cloud_training_state SET phase='READY',updated_at=?
+          WHERE location_id=? AND run_id=?`).bind(completedAt,locationId,runId)
+      ]
+    });
+  }
+}
+
+async function processTrainingStep(env: Env, locationId: string): Promise<void> {
+  const owner = crypto.randomUUID();
+  const nowSec = Math.floor(Date.now()/1000);
+  // Atomic conditional upsert: overlapping Cron/manual invocations cannot share
+  // a training cursor or apply the same online-learning batch twice.
+  const acquired = await env.DB.prepare(`INSERT INTO cloud_job_leases
+    (location_id,owner,lease_until_sec,generation) VALUES(?,?,?,1)
+    ON CONFLICT(location_id) DO UPDATE SET owner=excluded.owner,
+      lease_until_sec=excluded.lease_until_sec,generation=cloud_job_leases.generation+1
+    WHERE cloud_job_leases.lease_until_sec < ?`)
+    .bind(locationId,owner,nowSec+55,nowSec).run();
+  if (Number(acquired.meta?.changes || 0) !== 1) return;
+  try {
+    await processTrainingStepLocked(env,locationId);
+  } finally {
+    // Ownership check ensures an expired earlier lease cannot release a newer one.
+    await env.DB.prepare(`UPDATE cloud_job_leases SET lease_until_sec=0
+      WHERE location_id=? AND owner=?`).bind(locationId,owner).run();
+  }
+}
+
+/** Apply new completed observations to the current cloud model without refitting history. */
+async function applyOnlineLearning(env: Env, locationId: string, nowSec: number, maxObservations = 3): Promise<number> {
+  const stored = await loadModel(env,locationId);
+  if (!stored || stored.modelVersion !== MODEL_VERSION) return 0;
+  let cursorSec = stored.model.trainingEndSec;
+  const seedRows = await env.DB.prepare(`SELECT payload_json FROM cloud_observations
+    WHERE location_id=? AND timestamp_sec<=? ORDER BY timestamp_sec DESC LIMIT 3`)
+    .bind(locationId,cursorSec).all<DbRow>();
+  const history = (seedRows.results || []).map(row=>parsePayload(row.payload_json))
+    .filter((x):x is Observation=>x!==null).reverse();
+  if (!cursorSec || history.length < 3) return 0;
+  const nextRows = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
+    WHERE location_id=? AND timestamp_sec>? ORDER BY timestamp_sec ASC LIMIT ?`)
+    .bind(locationId,cursorSec,Math.max(1,Math.min(8,Math.floor(maxObservations)))).all<DbRow>();
+  const weights = [...stored.model.weights];
+  let learned = 0;
+  for (const row of nextRows.results || []) {
+    const target = parsePayload(row.payload_json);
+    if (!target) continue;
+    const recent = history.slice(-3);
+    if (recent.length===3 && recent[1].timestampSec-recent[0].timestampSec===HOUR &&
+        recent[2].timestampSec-recent[1].timestampSec===HOUR &&
+        target.timestampSec-recent[2].timestampSec===HOUR) {
+      const features = makeFeatures(target.timestampSec,[recent[2],recent[1],recent[0]],
+        stored.timezone,stored.context);
+      const normalized = (target.temperatureC-20)/10;
+      const error = dotFeatures(weights,features)-normalized;
+      for (let index=0;index<62;index++) {
+        const regularization = index===0 ? 0 : 2*0.012*weights[index];
+        weights[index] -= ONLINE_LEARNING_RATE*(2*error*features[index]+regularization);
+      }
+      learned++;
+    }
+    history.push(target);
+    if (history.length>3) history.shift();
+    cursorSec = target.timestampSec;
+  }
+  if (cursorSec <= stored.model.trainingEndSec) return 0;
+  const model = {...stored.model,weights,trainingExamples:stored.model.trainingExamples+learned,
+    trainedAtSec:nowSec,trainingEndSec:cursorSec};
+  const beforeFingerprint = await sha256Hex(JSON.stringify(stored.model.weights));
+  const afterFingerprint = await sha256Hex(JSON.stringify(weights));
+  const fromTimestampSec = stored.model.trainingEndSec;
+  const createdAt = new Date().toISOString();
+  await saveTrainedModel(env,locationId,model,{context:stored.context,timezone:stored.timezone},cursorSec,{
+    modelFingerprint:afterFingerprint,
+    extraStatements:[env.DB.prepare(`INSERT INTO cloud_online_learning_log
+      (location_id,from_timestamp_sec,to_timestamp_sec,observations_processed,examples_learned,
+       model_version,before_model_fingerprint,after_model_fingerprint,created_at)
+      VALUES(?,?,?,?,?,?,?,?,?)`)
+      .bind(locationId,fromTimestampSec,cursorSec,(nextRows.results || []).length,learned,MODEL_VERSION,
+        beforeFingerprint,afterFingerprint,createdAt)]
+  });
+  return learned;
+}
+
 async function latestObservations(env: Env, locationId: string, limit: number): Promise<Observation[]> {
   const rows = await env.DB.prepare(
     "SELECT payload_json FROM cloud_observations WHERE location_id=? ORDER BY timestamp_sec DESC LIMIT ?"
@@ -524,17 +1209,17 @@ async function loadCloudFeedback(env: Env, locationId: string, beforeTimestampSe
   const liveQuery = beforeTimestampSec == null
     ? env.DB.prepare(`SELECT target_timestamp_sec,predicted_temp_c,actual_temp_c,local_hour,temperature_trend_c,
         cloud_cover_pct,solar_radiation_wm2,weather_code FROM cloud_verified_forecasts
-        WHERE location_id=? ORDER BY target_timestamp_sec DESC LIMIT 5000`).bind(locationId)
+        WHERE location_id=? ORDER BY target_timestamp_sec DESC LIMIT 256`).bind(locationId)
     : env.DB.prepare(`SELECT target_timestamp_sec,predicted_temp_c,actual_temp_c,local_hour,temperature_trend_c,
         cloud_cover_pct,solar_radiation_wm2,weather_code FROM cloud_verified_forecasts
-        WHERE location_id=? AND target_timestamp_sec<? ORDER BY target_timestamp_sec DESC LIMIT 5000`).bind(locationId,beforeTimestampSec);
+        WHERE location_id=? AND target_timestamp_sec<? ORDER BY target_timestamp_sec DESC LIMIT 256`).bind(locationId,beforeTimestampSec);
   const importedQuery = beforeTimestampSec == null
     ? env.DB.prepare(`SELECT target_timestamp_sec,predicted_temp_c,actual_temp_c,local_hour,temperature_trend_c,
         cloud_cover_pct,solar_radiation_wm2,weather_code FROM cloud_imported_feedback
-        WHERE location_id=? ORDER BY target_timestamp_sec DESC LIMIT 5000`).bind(locationId)
+        WHERE location_id=? ORDER BY target_timestamp_sec DESC LIMIT 256`).bind(locationId)
     : env.DB.prepare(`SELECT target_timestamp_sec,predicted_temp_c,actual_temp_c,local_hour,temperature_trend_c,
         cloud_cover_pct,solar_radiation_wm2,weather_code FROM cloud_imported_feedback
-        WHERE location_id=? AND target_timestamp_sec<? ORDER BY target_timestamp_sec DESC LIMIT 5000`).bind(locationId,beforeTimestampSec);
+        WHERE location_id=? AND target_timestamp_sec<? ORDER BY target_timestamp_sec DESC LIMIT 256`).bind(locationId,beforeTimestampSec);
   const [liveResult, importedResult] = await Promise.all([
     liveQuery.all<DbRow>(), importedQuery.all<DbRow>()
   ]);
@@ -560,7 +1245,7 @@ async function loadCloudFeedback(env: Env, locationId: string, beforeTimestampSe
       weatherCode:row.weather_code==null?null:Number(row.weather_code)
     });
   }
-  return [...byTarget.values()].sort((a,b)=>b.targetTimestampSec-a.targetTimestampSec).slice(0,5000);
+  return [...byTarget.values()].sort((a,b)=>b.targetTimestampSec-a.targetTimestampSec).slice(0,256);
 }
 
 async function recordVerifiedForecast(
@@ -578,20 +1263,40 @@ async function recordVerifiedForecast(
 }
 
 async function reconcileLiveForecasts(env: Env, locationId: string, observations: Observation[], verifiedAtSec: number): Promise<number> {
-  let verified = 0;
-  for (const actual of observations) {
-    const rows = await env.DB.prepare(`SELECT id,payload_json FROM forecast_vintages
-      WHERE location_id=? AND source='templearn-algorithm' AND target_time=?`)
-      .bind(locationId,iso(actual.timestampSec)).all<DbRow>();
-    for (const row of rows.results || []) {
-      let prediction: PredictionResult;
-      try { prediction = JSON.parse(String(row.payload_json)) as PredictionResult; } catch { continue; }
-      if (!Number.isFinite(prediction.predictedTempC)) continue;
-      await recordVerifiedForecast(env,locationId,Number(row.id),prediction,actual.temperatureC,"LIVE",verifiedAtSec);
-      verified++;
-    }
+  if (!observations.length) return 0;
+  const minTimestamp = Math.min(...observations.map(row=>row.timestampSec));
+  const maxTimestamp = Math.max(...observations.map(row=>row.timestampSec));
+  const rows = await env.DB.prepare(`SELECT f.id,f.payload_json,o.timestamp_sec,o.temperature_c
+    FROM forecast_vintages f
+    INNER JOIN cloud_observations o ON o.location_id=f.location_id
+      AND o.timestamp_sec=CAST(strftime('%s',f.target_time) AS INTEGER)
+    LEFT JOIN cloud_verified_forecasts v ON v.forecast_id=f.id
+    WHERE f.location_id=? AND f.source='templearn-algorithm'
+      AND f.target_time>=? AND f.target_time<=? AND v.forecast_id IS NULL
+    ORDER BY f.target_time ASC LIMIT 64`)
+    .bind(locationId,iso(minTimestamp),iso(maxTimestamp)).all<DbRow>();
+  const statements: D1PreparedStatement[] = [];
+  for (const row of rows.results || []) {
+    let prediction: PredictionResult;
+    try { prediction = JSON.parse(String(row.payload_json)) as PredictionResult; } catch { continue; }
+    const predicted = finiteNumber(prediction.predictedTempC);
+    const actual = finiteNumber(Number(row.temperature_c));
+    if (predicted === null || actual === null) continue;
+    const error = actual - predicted;
+    statements.push(env.DB.prepare(`INSERT OR IGNORE INTO cloud_verified_forecasts
+      (forecast_id,location_id,target_timestamp_sec,predicted_temp_c,actual_temp_c,local_hour,
+       temperature_trend_c,cloud_cover_pct,solar_radiation_wm2,weather_code,error_c,verification_method,verified_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+      .bind(Number(row.id),locationId,Number(row.timestamp_sec),predicted,actual,
+        prediction.localHour,prediction.temperatureTrendC,prediction.cloudCoverPct,
+        prediction.solarRadiationWm2,prediction.weatherCode,error,"LIVE",iso(verifiedAtSec)));
   }
-  return verified;
+  let inserted = 0;
+  for (let offset=0;offset<statements.length;offset+=100) {
+    const result = await env.DB.batch(statements.slice(offset,offset+100));
+    for (const item of result) inserted += Number(item.meta?.changes || 0);
+  }
+  return inserted;
 }
 
 async function runWalkForwardReplay(env: Env, locationId: string, nowSec: number): Promise<number> {
@@ -689,38 +1394,73 @@ async function syncLocation(env: Env, locationId: string, nowMs = Date.now()): P
     return { ok: false, location_id: locationId, reason: "Initial historical upload is not complete" };
   }
   const nowSec = Math.floor(nowMs / 1000);
-  const fetched = await fetchPastObservations(env,locationId,nowSec);
-  const liveVerified = await reconcileLiveForecasts(env,locationId,fetched.rows,nowSec);
-  const existingModel = await loadModel(env,locationId);
-  let trained = existingModel?.model || null;
-  if (!trained || fetched.inserted > 0) trained = await trainModel(env,locationId);
-  const replayed = fetched.inserted > 0 || !existingModel
-    ? await runWalkForwardReplay(env,locationId,nowSec) : 0;
-  const prediction = await generateForecast(env,locationId,nowSec);
-  const counts = await getCounts(env,locationId);
+  let syncStage = "recovery";
+  try {
+    const recovered = await recoverOlderGap(env,locationId,nowSec);
+    syncStage = "live_observation_import";
+    const fetched = await fetchPastObservations(env,locationId,nowSec);
+    syncStage = "forecast_verification";
+    const liveVerified = await reconcileLiveForecasts(env,locationId,fetched.rows,nowSec);
+    syncStage = "training_job_setup";
+    await ensureTrainingJob(env,locationId);
+    syncStage = "online_learning";
+    const onlineUpdates = await applyOnlineLearning(env,locationId,nowSec);
+    syncStage = "model_load";
+    const trained = await loadModel(env,locationId);
+    syncStage = "forecast_generation";
+    const prediction = await generateForecast(env,locationId,nowSec);
+    syncStage = "count_queries";
+    const counts = await getCounts(env,locationId);
+    syncStage = "training_status";
+    const training = await trainingStatus(env,locationId);
+    return {
+      ok: !!prediction,
+      location_id: locationId,
+      recovered_archive_rows: recovered.inserted,
+      recovery_cursor_sec: recovered.toSec,
+      recovery_complete: recovered.complete,
+      newly_imported_96h_rows: fetched.inserted,
+      live_forecasts_verified: liveVerified,
+      online_learning_updates: onlineUpdates,
+      model_ready: !!trained,
+      training_examples: trained?.model.trainingExamples || 0,
+      training,
+      prediction,
+      counts,
+      input_source: "Open-Meteo Historical Weather recovery plus Best Match completed past hours"
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error("TempLearn sync failed", { locationId, stage: syncStage, error: detail });
+    throw new Error("SYNC_STAGE=" + syncStage + "; " + detail);
+  }
   return {
     ok: !!prediction,
     location_id: locationId,
+    recovered_archive_rows: recovered.inserted,
+    recovery_cursor_sec: recovered.toSec,
+    recovery_complete: recovered.complete,
     newly_imported_96h_rows: fetched.inserted,
     live_forecasts_verified: liveVerified,
-    walk_forward_checks_added: replayed,
+    online_learning_updates: onlineUpdates,
     model_ready: !!trained,
-    training_examples: trained?.trainingExamples || 0,
+    training_examples: trained?.model.trainingExamples || 0,
+    training: await trainingStatus(env,locationId),
     prediction,
     counts,
-    input_source: "Open-Meteo Best Match completed past hours only"
+    input_source: "Open-Meteo Historical Weather recovery plus Best Match completed past hours"
   };
 }
 
 async function getCounts(env: Env, locationId: string): Promise<Record<string, number>> {
-  const observations = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?").bind(locationId).first<DbRow>();
+  const observationCount = await getObservationCount(env,locationId);
   const live = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_verified_forecasts WHERE location_id=? AND verification_method='LIVE'").bind(locationId).first<DbRow>();
   const replay = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_verified_forecasts WHERE location_id=? AND verification_method='WALK_FORWARD_REPLAY'").bind(locationId).first<DbRow>();
   const pending = await env.DB.prepare(`SELECT COUNT(*) AS count FROM forecast_vintages f
     LEFT JOIN cloud_verified_forecasts v ON v.forecast_id=f.id
     WHERE f.location_id=? AND f.source='templearn-algorithm' AND v.forecast_id IS NULL`).bind(locationId).first<DbRow>();
   return {
-    storedObservations: Number(observations?.count || 0),
+    storedObservations: observationCount,
     liveVerified: Number(live?.count || 0),
     walkForwardVerified: Number(replay?.count || 0),
     pendingForecasts: Number(pending?.count || 0)
@@ -732,6 +1472,7 @@ async function dashboard(env: Env, locationId: string): Promise<Record<string, u
   const sharedState = await loadModel(env,SHARED_MODEL_KEY);
   const bootstrap = await bootstrapState(env,locationId);
   const observations = await latestObservations(env,locationId,72);
+  const training = await trainingStatus(env,locationId);
   const latestForecastRow = await env.DB.prepare(`SELECT issued_at,target_time,payload_json FROM forecast_vintages
     WHERE location_id=? AND source='templearn-algorithm' ORDER BY issued_at DESC LIMIT 1`)
     .bind(locationId).first<DbRow>();
@@ -773,6 +1514,7 @@ async function dashboard(env: Env, locationId: string): Promise<Record<string, u
       modelVersion: sharedState.modelVersion
     } : null,
     latestForecast,
+    training,
     observations,
     counts: await getCounts(env,locationId)
   };
@@ -787,7 +1529,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
   if (url.pathname === "/health" && request.method === "GET") {
     return json({
       ok: true, service: "templearn-cloud",
-      engine: "cloud-authoritative 62-feature training + local/shared models + online error correction + walk-forward replay",
+      engine: "cloud-authoritative 62-feature staged training + bounded online learning + live forecast verification",
       featureCount: 62, androidRole: "user-interface-and-cache",
       recentInputHours: 96, futureProviderTemperatureInputs: false
     });
@@ -815,8 +1557,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     await ensureSchema(env);
     const locationId = url.searchParams.get("locationId") || env.LOCATION_ID;
     const state = await bootstrapState(env,locationId);
-    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?")
-      .bind(locationId).first<DbRow>();
+    const observationCount = await getObservationCount(env,locationId);
     return json({
       ok: true, locationId,
       complete: Number(state?.complete || 0) === 1,
@@ -827,7 +1568,7 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
       uploadedFeedbackRows: Number(state?.uploaded_feedback || 0),
       lastUploadedFeedbackTimestampSec: Number(state?.last_uploaded_feedback_timestamp_sec || 0),
       feedbackComplete: Number(state?.feedback_complete || 0) === 1,
-      cloudObservationCount: Number(count?.count || 0)
+      cloudObservationCount: observationCount
     });
   }
   if (url.pathname === "/v1/bootstrap/start" && request.method === "POST") {
@@ -950,10 +1691,9 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     const locationId = String(body.locationId || env.LOCATION_ID);
     const state = await bootstrapState(env,locationId);
     if (!state) return json({ error: "Bootstrap was not started" },409);
-    const count = await env.DB.prepare("SELECT COUNT(*) AS count FROM cloud_observations WHERE location_id=?")
-      .bind(locationId).first<DbRow>();
-    if (Number(count?.count || 0) < Number(state.expected_rows || 0)) {
-      return json({ error: "Historical upload is incomplete", expectedRows: Number(state.expected_rows || 0), cloudRows: Number(count?.count || 0) },409);
+    const observationCount = await getObservationCount(env,locationId);
+    if (observationCount < Number(state.expected_rows || 0)) {
+      return json({ error: "Historical upload is incomplete", expectedRows: Number(state.expected_rows || 0), cloudRows: observationCount },409);
     }
     if (Number(state.feedback_complete || 0) !== 1) {
       return json({ error: "Existing verified forecast feedback has not finished uploading" },409);
@@ -969,6 +1709,11 @@ async function handleRequest(request: Request, env: Env): Promise<Response> {
     const locationId = String(body.locationId || env.LOCATION_ID);
     try { return json(await syncLocation(env,locationId)); }
     catch (error) { return json({ error: error instanceof Error ? error.message : "Cloud sync failed" },422); }
+  }
+  if (url.pathname === "/v1/training/status" && request.method === "GET") {
+    await ensureSchema(env);
+    const locationId = url.searchParams.get("locationId") || env.LOCATION_ID;
+    return json({ok:true,locationId,training:await trainingStatus(env,locationId)});
   }
   if (url.pathname === "/v1/dashboard" && request.method === "GET") {
     await ensureSchema(env);
@@ -995,9 +1740,24 @@ export default {
   async scheduled(event: ScheduledController, env: Env): Promise<void> {
     await ensureSchema(env);
     const rows = await env.DB.prepare("SELECT location_id FROM cloud_bootstrap_state WHERE complete=1").all<DbRow>();
+    const runHourlySync = new Date(event.scheduledTime).getUTCMinutes() === 0;
     for (const row of rows.results || []) {
-      try { await syncLocation(env,String(row.location_id),event.scheduledTime); }
-      catch { /* One location's transient provider error must not stop other scheduled locations. */ }
+      const locationId = String(row.location_id);
+      // A single minutely trigger handles both jobs. At minute zero it performs
+      // the hourly collection first, then exactly one training checkpoint. This
+      // avoids two concurrent Cron invocations racing the same D1 cursor.
+      if (runHourlySync) {
+        try { await syncLocation(env,locationId,event.scheduledTime); }
+        catch (error) {
+          // The next hourly run resumes from the persisted recovery cursor.
+          console.error("TempLearn hourly cloud sync failed",locationId,error);
+        }
+      }
+      try { await processTrainingStep(env,locationId); }
+      catch (error) {
+        // Training checkpoints make the next minute safe to retry.
+        console.error("TempLearn staged training step failed",locationId,error);
+      }
     }
   }
 };

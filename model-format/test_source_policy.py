@@ -280,7 +280,9 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIn("liveVerified", main)
         self.assertIn("verification_method TEXT NOT NULL", worker)
         self.assertIn("WALK_FORWARD_REPLAY", worker)
-        self.assertIn('actual.temperatureC,"LIVE",verifiedAtSec', worker)
+        self.assertIn("f.source='templearn-algorithm'", worker)
+        self.assertIn("INSERT OR IGNORE INTO cloud_verified_forecasts", worker)
+        self.assertIn('error,"LIVE",iso(verifiedAtSec)', worker)
 
     def test_live_forecast_targets_next_local_hour_when_observations_lag(self):
         feedback = (KOTLIN / "PredictionFeedback.kt").read_text(encoding="utf-8")
@@ -386,6 +388,62 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIn('code == 429 || code in 500..599', client)
         self.assertIn('getHeaderField("Retry-After")', client)
         self.assertIn('MAX_RETRIES = 4', client)
+
+    def test_cloud_sync_uses_resumable_training_and_recovery(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        wrangler = (ROOT / "cloud/wrangler.toml").read_text(encoding="utf-8")
+        sync_start = worker.index("async function syncLocation")
+        sync_end = worker.index("async function getCounts", sync_start)
+        sync = worker[sync_start:sync_end]
+        scheduled_start = worker.index("async scheduled")
+        scheduled = worker[scheduled_start:]
+
+        self.assertIn("recoverOlderGap(env,locationId,nowSec)", sync)
+        self.assertIn("processTrainingStep(env,locationId)", scheduled)
+        self.assertNotIn("trainModel(env,locationId)", sync)
+        self.assertNotIn("runWalkForwardReplay(env,locationId", sync)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_state", worker)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_examples", worker)
+        self.assertIn("PREPARE_EXAMPLES_PER_STEP = 4", worker)
+        self.assertIn("TRAIN_BATCH_SIZE = 64", worker)
+        self.assertIn("maxObservations = 3", worker)
+        self.assertIn('crons = ["* * * * *"]', wrangler)
+        self.assertIn('"/v1/training/status"', worker)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_observation_counts", worker)
+        self.assertIn("observation_count=observation_count+?", worker)
+        count_start = worker.index("async function getCounts")
+        count_end = worker.index("async function dashboard", count_start)
+        self.assertNotIn("COUNT(*) AS count FROM cloud_observations", worker[count_start:count_end])
+
+    def test_cloud_training_has_lineage_fingerprints_and_completion_proof(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_training_runs", worker)
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_online_learning_log", worker)
+        self.assertIn("dataset_hash", worker)
+        self.assertIn("dataset_fingerprint", worker)
+        self.assertIn("model_fingerprint", worker)
+        self.assertIn("crypto.subtle.digest", worker)
+        self.assertIn("trained_presentations", worker)
+        self.assertIn("epochs_completed", worker)
+        self.assertIn("status='COMPLETE'", worker)
+        self.assertIn("trainedExamplePresentations", worker)
+        self.assertIn("await env.DB.batch([modelWrite,...(audit.extraStatements || [])])", worker)
+
+    def test_training_preparation_does_not_skip_unconsumed_short_final_pages(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        self.assertIn("let consumedRows = 0", worker)
+        self.assertIn("consumedRows === rows.length", worker)
+        self.assertIn("Only mark preparation complete after every fetched row was read", worker)
+
+    def test_cloud_training_and_online_learning_are_serialized_and_exactly_once(self):
+        worker = (ROOT / "cloud/src/index.ts").read_text(encoding="utf-8")
+        self.assertIn("CREATE TABLE IF NOT EXISTS cloud_job_leases", worker)
+        self.assertIn("ON CONFLICT(location_id) DO UPDATE SET owner=excluded.owner", worker)
+        self.assertIn("WHERE cloud_job_leases.lease_until_sec < ?", worker)
+        self.assertIn("INSERT INTO cloud_online_learning_log", worker)
+        self.assertIn("PRIMARY KEY(location_id,from_timestamp_sec)", worker)
+        self.assertIn("run_id=? AND example_index>=?", worker)
+        self.assertIn("WHERE location_id=? AND run_id=?", worker)
 
 
 if __name__ == "__main__":
