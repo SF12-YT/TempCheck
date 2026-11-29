@@ -1473,10 +1473,16 @@ export default {
       // avoids two concurrent Cron invocations racing the same D1 cursor.
       if (runHourlySync) {
         try { await syncLocation(env,locationId,event.scheduledTime); }
-        catch { /* The next hourly run resumes from the persisted recovery cursor. */ }
+        catch (error) {
+          // The next hourly run resumes from the persisted recovery cursor.
+          console.error("TempLearn hourly cloud sync failed",locationId,error);
+        }
       }
       try { await processTrainingStep(env,locationId); }
-      catch { /* Training checkpoints make the next minute safe to retry. */ }
+      catch (error) {
+        // Training checkpoints make the next minute safe to retry.
+        console.error("TempLearn staged training step failed",locationId,error);
+      }
     }
   }
 };
