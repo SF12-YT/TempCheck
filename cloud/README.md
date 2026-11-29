@@ -30,7 +30,7 @@ shortwave_radiation
 
 It sets `past_hours=96`, `forecast_hours=0`, `timeformat=unixtime`, temperature in Celsius, wind in km/h, precipitation in mm and `models=best_match`. Future provider temperature forecasts are not used as prediction inputs. The source values are Open-Meteo Best Match model-derived past-hour estimates, not direct thermometer observations.
 
-When the initial history and feedback migration complete, the Worker queues historical feature preparation. Preparation is paged through D1 and does not block bootstrap completion. Once enough examples are prepared, a simple baseline keeps forecasts available while the fitted model is trained in small, checkpointed batches. The completed model replaces the baseline after validation.
+When the initial history and feedback migration complete, the Worker queues historical feature preparation. Preparation is paged through D1 and does not block bootstrap completion. An initial last-observation persistence baseline keeps forecasts available while historical features are prepared and the fitted model is trained in small, checkpointed batches. The completed model replaces the baseline after validation.
 
 ## Ongoing operation
 
@@ -73,7 +73,7 @@ The current prototype embeds the sync key in the APK, which makes it extractable
 - `POST /v1/bootstrap/batch` — upload up to 1,500 ordered observations.
 - `POST /v1/bootstrap/feedback/batch` — upload up to 1,500 ordered legacy verified-error samples.
 - `POST /v1/bootstrap/feedback/complete` — finish legacy feedback transfer.
-- `POST /v1/bootstrap/complete` — close initial transfer and train/run the cloud engine.
+- `POST /v1/bootstrap/complete` — close the initial transfer, queue historical training and start cloud synchronisation.
 - `POST /v1/sync` — retrieve new 96-hour input data, learn, verify and forecast.
 - `GET /v1/dashboard?locationId=...` — cached model, training progress, recent observations, latest cloud forecast and counts.
 - `GET /v1/training/status?locationId=...` — staged training phase and checkpoint progress.
