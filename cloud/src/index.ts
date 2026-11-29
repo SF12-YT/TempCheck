@@ -889,25 +889,25 @@ function dotFeatures(weights: number[], features: number[]): number {
   return sum;
 }
 
-async function processTrainingStep(env: Env, locationId: string): Promise<void> {
+async function processTrainingStepLocked(env: Env, locationId: string): Promise<void> {
   await ensureTrainingJob(env,locationId);
   const state = await env.DB.prepare("SELECT * FROM cloud_training_state WHERE location_id=?")
     .bind(locationId).first<DbRow>();
   if (!state) return;
-  let phase = String(state.phase);
+  const phase = String(state.phase);
   if (phase === "WAITING_DATA") return;
   if (phase === "READY") {
     await applyOnlineLearning(env,locationId,Math.floor(Date.now()/1000));
     return;
   }
+  const runId = String(state.run_id || "");
+  if (!runId) return;
   const location = await getLocation(env,locationId);
 
   if (phase === "PREPARE") {
     const cursorSec = Number(state.cursor_sec || 0);
     const sourceEndSec = Number(state.source_end_sec || 0);
     const stride = Number(state.stride || 4);
-    const runId = String(state.run_id || "");
-    if (!runId) return;
     const pageLimit = Math.min(PREPARE_ROWS_PER_STEP,Math.max(4,stride*PREPARE_EXAMPLES_PER_STEP));
     const result = await env.DB.prepare(`SELECT timestamp_sec,payload_json FROM cloud_observations
       WHERE location_id=? AND timestamp_sec>? AND timestamp_sec<=?
@@ -980,8 +980,9 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     await env.DB.batch([...inserts,checkpoint,audit]);
     return;
   }
+
   const preparedCount = Number(state.prepared_count || 0);
-  const trainingCount = Math.min(Math.max(Math.floor(preparedCount * 0.8),1),preparedCount-1);
+  const trainingCount = Math.min(Math.max(Math.floor(preparedCount*0.8),1),preparedCount-1);
   let weights: number[];
   try { weights = JSON.parse(String(state.weights_json || "[]")); } catch { return; }
   if (!Array.isArray(weights) || weights.length !== 62) return;
@@ -989,15 +990,20 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
 
   if (phase === "TRAIN") {
     const result = await env.DB.prepare(`SELECT features_json,target_normalized FROM cloud_training_examples
-      WHERE location_id=? AND example_index>=? AND example_index<?
+      WHERE location_id=? AND run_id=? AND example_index>=? AND example_index<?
       ORDER BY example_index ASC LIMIT ?`)
-      .bind(locationId,offset,trainingCount,TRAIN_BATCH_SIZE).all<DbRow>();
+      .bind(locationId,runId,offset,trainingCount,TRAIN_BATCH_SIZE).all<DbRow>();
     const rows = result.results || [];
     if (!rows.length) {
-      const nextEpoch = Number(state.epoch || 0) + 1;
-      await env.DB.prepare(`UPDATE cloud_training_state SET
-        phase=?,epoch=?,example_offset=0,updated_at=? WHERE location_id=?`)
-        .bind(nextEpoch>=TRAINING_EPOCHS?"VALIDATE":"TRAIN",nextEpoch,new Date().toISOString(),locationId).run();
+      const nextEpoch = Number(state.epoch || 0)+1;
+      const nextPhase = nextEpoch>=TRAINING_EPOCHS?"VALIDATE":"TRAIN";
+      const now = new Date().toISOString();
+      await env.DB.batch([
+        env.DB.prepare(`UPDATE cloud_training_state SET phase=?,epoch=?,example_offset=0,updated_at=?
+          WHERE location_id=? AND run_id=?`).bind(nextPhase,nextEpoch,now,locationId,runId),
+        env.DB.prepare(`UPDATE cloud_training_runs SET status=?,epochs_completed=?,updated_at=? WHERE run_id=?`)
+          .bind(nextPhase==="VALIDATE"?"VALIDATING":"TRAINING",nextEpoch,now,runId)
+      ]);
       return;
     }
     const gradient = Array<number>(62).fill(0);
@@ -1013,29 +1019,31 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
     if (valid) {
       for (let index=0;index<62;index++) {
         const regularization = index===0 ? 0 : 2*0.012*weights[index];
-        weights[index] -= TRAINING_LEARNING_RATE * (gradient[index]/valid + regularization);
+        weights[index] -= TRAINING_LEARNING_RATE*(gradient[index]/valid+regularization);
       }
     }
     offset += rows.length;
-    if (offset >= trainingCount) {
-      const nextEpoch = Number(state.epoch || 0) + 1;
-      phase = nextEpoch >= TRAINING_EPOCHS ? "VALIDATE" : "TRAIN";
-      await env.DB.prepare(`UPDATE cloud_training_state SET phase=?,epoch=?,example_offset=?,
-        weights_json=?,updated_at=? WHERE location_id=?`)
-        .bind(phase,nextEpoch,phase==="VALIDATE"?trainingCount:0,JSON.stringify(weights),
-          new Date().toISOString(),locationId).run();
-    } else {
-      await env.DB.prepare(`UPDATE cloud_training_state SET example_offset=?,weights_json=?,
-        updated_at=? WHERE location_id=?`)
-        .bind(offset,JSON.stringify(weights),new Date().toISOString(),locationId).run();
-    }
+    const trainedPresentations = Number(state.trained_presentations || 0)+valid;
+    const now = new Date().toISOString();
+    const completedBatch = offset>=trainingCount;
+    const nextEpoch = Number(state.epoch || 0)+(completedBatch?1:0);
+    const nextPhase = completedBatch
+      ? (nextEpoch>=TRAINING_EPOCHS?"VALIDATE":"TRAIN") : "TRAIN";
+    const nextOffset = completedBatch ? (nextPhase==="VALIDATE"?trainingCount:0) : offset;
+    await env.DB.batch([
+      env.DB.prepare(`UPDATE cloud_training_state SET phase=?,epoch=?,example_offset=?,weights_json=?,
+        trained_presentations=?,updated_at=? WHERE location_id=? AND run_id=?`)
+        .bind(nextPhase,nextEpoch,nextOffset,JSON.stringify(weights),trainedPresentations,now,locationId,runId),
+      env.DB.prepare(`UPDATE cloud_training_runs SET status=?,epochs_completed=?,trained_presentations=?,updated_at=?
+        WHERE run_id=?`).bind(nextPhase==="VALIDATE"?"VALIDATING":"TRAINING",nextEpoch,trainedPresentations,now,runId)
+    ]);
     return;
   }
 
   if (phase === "VALIDATE") {
-    const result = await env.DB.prepare(`SELECT features_json,target_normalized,actual_c FROM cloud_training_examples
-      WHERE location_id=? AND example_index>=? ORDER BY example_index ASC LIMIT ?`)
-      .bind(locationId,offset,TRAIN_BATCH_SIZE).all<DbRow>();
+    const result = await env.DB.prepare(`SELECT features_json,actual_c FROM cloud_training_examples
+      WHERE location_id=? AND run_id=? AND example_index>=? ORDER BY example_index ASC LIMIT ?`)
+      .bind(locationId,runId,offset,TRAIN_BATCH_SIZE).all<DbRow>();
     const rows = result.results || [];
     let absSum = Number(state.validation_abs_sum || 0);
     let errorSum = Number(state.validation_error_sum || 0);
@@ -1051,16 +1059,22 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
       count++;
     }
     offset += rows.length;
-    if (!rows.length || offset >= preparedCount) {
-      await env.DB.prepare(`UPDATE cloud_training_state SET phase='FINALIZE',weights_json=?,
-        validation_abs_sum=?,validation_error_sum=?,validation_count=?,updated_at=?
-        WHERE location_id=?`)
-        .bind(JSON.stringify(weights),absSum,errorSum,count,new Date().toISOString(),locationId).run();
-    } else {
-      await env.DB.prepare(`UPDATE cloud_training_state SET example_offset=?,validation_abs_sum=?,
-        validation_error_sum=?,validation_count=?,updated_at=? WHERE location_id=?`)
-        .bind(offset,absSum,errorSum,count,new Date().toISOString(),locationId).run();
-    }
+    const now = new Date().toISOString();
+    const finished = !rows.length || offset>=preparedCount;
+    const checkpoint = finished
+      ? env.DB.prepare(`UPDATE cloud_training_state SET phase='FINALIZE',weights_json=?,
+          validation_abs_sum=?,validation_error_sum=?,validation_count=?,updated_at=?
+          WHERE location_id=? AND run_id=?`)
+          .bind(JSON.stringify(weights),absSum,errorSum,count,now,locationId,runId)
+      : env.DB.prepare(`UPDATE cloud_training_state SET example_offset=?,validation_abs_sum=?,
+          validation_error_sum=?,validation_count=?,updated_at=? WHERE location_id=? AND run_id=?`)
+          .bind(offset,absSum,errorSum,count,now,locationId,runId);
+    const audit = env.DB.prepare(`UPDATE cloud_training_runs SET status=?,validation_examples=?,
+      validation_mae_c=?,validation_bias_c=?,updated_at=? WHERE run_id=?`)
+      .bind(finished?"FINALIZING":"VALIDATING",count,count?absSum/count:null,
+        count?errorSum/count:null,now,runId);
+    await env.DB.batch([checkpoint,audit]);
+    return;
   }
 
   if (phase === "FINALIZE") {
@@ -1075,11 +1089,26 @@ async function processTrainingStep(env: Env, locationId: string): Promise<void> 
       trainingEndSec:Number(state.source_end_sec || 0),
       trainedLocationCount:1,trainingPriorWeights:null
     };
-    // Keep the model write repeatable: if the invocation is interrupted after
-    // saving weights, FINALIZE simply upserts the same completed model again.
-    await saveTrainedModel(env,locationId,model,location,Number(state.source_end_sec || 0));
-    await env.DB.prepare("UPDATE cloud_training_state SET phase='READY',updated_at=? WHERE location_id=?")
-      .bind(new Date().toISOString(),locationId).run();
+    const datasetFingerprint = String(state.dataset_hash || "");
+    const modelFingerprint = await sha256Hex(JSON.stringify(weights));
+    const completedAt = new Date().toISOString();
+    // Model, completed-run proof and READY checkpoint commit atomically.
+    await saveTrainedModel(env,locationId,model,location,Number(state.source_end_sec || 0),{
+      runId,datasetFingerprint,modelFingerprint,
+      trainedPresentations:Number(state.trained_presentations || 0),
+      epochsCompleted:Number(state.epoch || 0),
+      extraStatements:[
+        env.DB.prepare(`UPDATE cloud_training_runs SET status='COMPLETE',prepared_examples=?,
+          training_examples=?,validation_examples=?,epochs_completed=?,trained_presentations=?,
+          dataset_fingerprint=?,model_fingerprint=?,validation_mae_c=?,validation_bias_c=?,
+          completed_at=?,updated_at=? WHERE run_id=?`)
+          .bind(preparedCount,trainingCount,count,Number(state.epoch || 0),
+            Number(state.trained_presentations || 0),datasetFingerprint,modelFingerprint,
+            model.validationMaeC,model.validationBiasC,completedAt,completedAt,runId),
+        env.DB.prepare(`UPDATE cloud_training_state SET phase='READY',updated_at=?
+          WHERE location_id=? AND run_id=?`).bind(completedAt,locationId,runId)
+      ]
+    });
   }
 }
 
