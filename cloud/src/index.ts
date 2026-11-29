@@ -1394,14 +1394,46 @@ async function syncLocation(env: Env, locationId: string, nowMs = Date.now()): P
     return { ok: false, location_id: locationId, reason: "Initial historical upload is not complete" };
   }
   const nowSec = Math.floor(nowMs / 1000);
-  const recovered = await recoverOlderGap(env,locationId,nowSec);
-  const fetched = await fetchPastObservations(env,locationId,nowSec);
-  const liveVerified = await reconcileLiveForecasts(env,locationId,fetched.rows,nowSec);
-  await ensureTrainingJob(env,locationId);
-  const onlineUpdates = await applyOnlineLearning(env,locationId,nowSec);
-  const trained = await loadModel(env,locationId);
-  const prediction = await generateForecast(env,locationId,nowSec);
-  const counts = await getCounts(env,locationId);
+  let syncStage = "recovery";
+  try {
+    const recovered = await recoverOlderGap(env,locationId,nowSec);
+    syncStage = "live_observation_import";
+    const fetched = await fetchPastObservations(env,locationId,nowSec);
+    syncStage = "forecast_verification";
+    const liveVerified = await reconcileLiveForecasts(env,locationId,fetched.rows,nowSec);
+    syncStage = "training_job_setup";
+    await ensureTrainingJob(env,locationId);
+    syncStage = "online_learning";
+    const onlineUpdates = await applyOnlineLearning(env,locationId,nowSec);
+    syncStage = "model_load";
+    const trained = await loadModel(env,locationId);
+    syncStage = "forecast_generation";
+    const prediction = await generateForecast(env,locationId,nowSec);
+    syncStage = "count_queries";
+    const counts = await getCounts(env,locationId);
+    syncStage = "training_status";
+    const training = await trainingStatus(env,locationId);
+    return {
+      ok: !!prediction,
+      location_id: locationId,
+      recovered_archive_rows: recovered.inserted,
+      recovery_cursor_sec: recovered.toSec,
+      recovery_complete: recovered.complete,
+      newly_imported_96h_rows: fetched.inserted,
+      live_forecasts_verified: liveVerified,
+      online_learning_updates: onlineUpdates,
+      model_ready: !!trained,
+      training_examples: trained?.model.trainingExamples || 0,
+      training,
+      prediction,
+      counts,
+      input_source: "Open-Meteo Historical Weather recovery plus Best Match completed past hours"
+    };
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    console.error("TempLearn sync failed", { locationId, stage: syncStage, error: detail });
+    throw new Error("SYNC_STAGE=" + syncStage + "; " + detail);
+  }
   return {
     ok: !!prediction,
     location_id: locationId,
