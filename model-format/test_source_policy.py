@@ -280,7 +280,9 @@ class SourcePolicyTests(unittest.TestCase):
         self.assertIn("liveVerified", main)
         self.assertIn("verification_method TEXT NOT NULL", worker)
         self.assertIn("WALK_FORWARD_REPLAY", worker)
-        self.assertIn('actual.temperatureC,"LIVE",verifiedAtSec', worker)
+        self.assertIn("f.source='templearn-algorithm'", worker)
+        self.assertIn("INSERT OR IGNORE INTO cloud_verified_forecasts", worker)
+        self.assertIn('error,"LIVE",iso(verifiedAtSec)', worker)
 
     def test_live_forecast_targets_next_local_hour_when_observations_lag(self):
         feedback = (KOTLIN / "PredictionFeedback.kt").read_text(encoding="utf-8")
