@@ -1213,7 +1213,7 @@ async function syncLocation(env: Env, locationId: string, nowMs = Date.now()): P
     training: await trainingStatus(env,locationId),
     prediction,
     counts,
-    input_source: "Open-Meteo Best Match completed past hours only"
+    input_source: "Open-Meteo Historical Weather recovery plus Best Match completed past hours"
   };
 }
 
