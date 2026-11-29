@@ -644,16 +644,32 @@ async function loadModel(env: Env, locationId: string): Promise<{ model: Learned
   };
 }
 
+interface ModelSaveAudit {
+  runId?: string;
+  datasetFingerprint?: string;
+  modelFingerprint?: string;
+  trainedPresentations?: number;
+  epochsCompleted?: number;
+  extraStatements?: D1PreparedStatement[];
+}
+
+async function sha256Hex(value: string): Promise<string> {
+  const digest = await crypto.subtle.digest("SHA-256",new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,"0")).join("");
+}
+
 async function saveTrainedModel(
   env: Env, modelId: string, model: LearnedModel,
-  location: { context: ModelContext; timezone: string }, lastTrainedThroughSec: number
+  location: { context: ModelContext; timezone: string }, lastTrainedThroughSec: number,
+  audit: ModelSaveAudit = {}
 ): Promise<void> {
   const latest = modelId === SHARED_MODEL_KEY ? [] : await latestObservations(env,modelId,3);
-  await env.DB.prepare(`INSERT INTO cloud_model_state
+  const modelWrite = env.DB.prepare(`INSERT INTO cloud_model_state
     (location_id,weights_json,observations_json,feedback_json,context_json,timezone,model_version,updated_at,
      training_examples,validation_mae_c,validation_bias_c,validation_examples,trained_at_sec,
-     training_start_sec,training_end_sec,trained_location_count,last_trained_through_sec)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+     training_start_sec,training_end_sec,trained_location_count,last_trained_through_sec,
+     training_run_id,dataset_fingerprint,model_fingerprint,trained_presentations,epochs_completed)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     ON CONFLICT(location_id) DO UPDATE SET
      weights_json=excluded.weights_json,observations_json=excluded.observations_json,feedback_json='[]',
      context_json=excluded.context_json,timezone=excluded.timezone,model_version=excluded.model_version,
@@ -661,11 +677,21 @@ async function saveTrainedModel(
      validation_mae_c=excluded.validation_mae_c,validation_bias_c=excluded.validation_bias_c,
      validation_examples=excluded.validation_examples,trained_at_sec=excluded.trained_at_sec,
      training_start_sec=excluded.training_start_sec,training_end_sec=excluded.training_end_sec,
-     trained_location_count=excluded.trained_location_count,last_trained_through_sec=excluded.last_trained_through_sec`)
+     trained_location_count=excluded.trained_location_count,last_trained_through_sec=excluded.last_trained_through_sec,
+     training_run_id=COALESCE(excluded.training_run_id,cloud_model_state.training_run_id),
+     dataset_fingerprint=COALESCE(excluded.dataset_fingerprint,cloud_model_state.dataset_fingerprint),
+     model_fingerprint=COALESCE(excluded.model_fingerprint,cloud_model_state.model_fingerprint),
+     trained_presentations=COALESCE(excluded.trained_presentations,cloud_model_state.trained_presentations),
+     epochs_completed=COALESCE(excluded.epochs_completed,cloud_model_state.epochs_completed)`)
     .bind(modelId,JSON.stringify(model.weights),JSON.stringify(latest),JSON.stringify([]),JSON.stringify(location.context),
       location.timezone,MODEL_VERSION,new Date().toISOString(),model.trainingExamples,model.validationMaeC,
       model.validationBiasC,model.validationExamples,model.trainedAtSec,model.trainingStartSec,
-      model.trainingEndSec,model.trainedLocationCount,lastTrainedThroughSec).run();
+      model.trainingEndSec,model.trainedLocationCount,lastTrainedThroughSec,audit.runId ?? null,
+      audit.datasetFingerprint ?? null,audit.modelFingerprint ?? null,audit.trainedPresentations ?? null,
+      audit.epochsCompleted ?? null);
+  // D1 batches are atomic: the model and its completion/online-learning ledger
+  // either move forward together or remain at the preceding checkpoint.
+  await env.DB.batch([modelWrite,...(audit.extraStatements || [])]);
 }
 
 const SHARED_MODEL_KEY = "__templearn_shared_weather_model__";
