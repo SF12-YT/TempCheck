@@ -155,7 +155,12 @@ async function ensureSchema(env: Env): Promise<void> {
     ["training_start_sec", "INTEGER NOT NULL DEFAULT 0"],
     ["training_end_sec", "INTEGER NOT NULL DEFAULT 0"],
     ["trained_location_count", "INTEGER NOT NULL DEFAULT 1"],
-    ["last_trained_through_sec", "INTEGER NOT NULL DEFAULT 0"]
+    ["last_trained_through_sec", "INTEGER NOT NULL DEFAULT 0"],
+    ["training_run_id", "TEXT"],
+    ["dataset_fingerprint", "TEXT"],
+    ["model_fingerprint", "TEXT"],
+    ["trained_presentations", "INTEGER NOT NULL DEFAULT 0"],
+    ["epochs_completed", "INTEGER NOT NULL DEFAULT 0"]
   ]) await ensureColumn(env, "cloud_model_state", column, declaration);
 
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS cloud_observations (
