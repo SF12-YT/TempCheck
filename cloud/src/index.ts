@@ -661,6 +661,27 @@ const ONLINE_LEARNING_RATE = 0.0008;
 async function ensureTrainingJob(env: Env, locationId: string): Promise<void> {
   const model = await loadModel(env,locationId);
   if (model?.modelVersion === MODEL_VERSION) return;
+  if (!model) {
+    // Until the historical trainer finishes its first pass, seed a transparent
+    // persistence baseline so the service can still issue a forecast.
+    const recent = await latestObservations(env,locationId,3);
+    if (recent.length === 3 && recent[1].timestampSec-recent[0].timestampSec===HOUR &&
+        recent[2].timestampSec-recent[1].timestampSec===HOUR) {
+      const location = await getLocation(env,locationId);
+      const weights = Array<number>(62).fill(0);
+      weights[0] = (recent[2].temperatureC-20)/10;
+      const trainedAtSec = Math.floor(Date.now()/1000);
+      await env.DB.prepare(`INSERT OR IGNORE INTO cloud_model_state
+        (location_id,weights_json,observations_json,feedback_json,context_json,timezone,model_version,updated_at,
+         training_examples,validation_mae_c,validation_bias_c,validation_examples,trained_at_sec,
+         training_start_sec,training_end_sec,trained_location_count,last_trained_through_sec)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .bind(locationId,JSON.stringify(weights),JSON.stringify(recent),JSON.stringify([]),
+          JSON.stringify(location.context),location.timezone,MODEL_VERSION+"-bootstrap",
+          new Date().toISOString(),0,null,null,0,trainedAtSec,recent[0].timestampSec,
+          recent[2].timestampSec,1,recent[2].timestampSec).run();
+    }
+  }
   const existing = await env.DB.prepare(
     "SELECT phase FROM cloud_training_state WHERE location_id=?"
   ).bind(locationId).first<DbRow>();
