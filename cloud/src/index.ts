@@ -1112,6 +1112,27 @@ async function processTrainingStepLocked(env: Env, locationId: string): Promise<
   }
 }
 
+async function processTrainingStep(env: Env, locationId: string): Promise<void> {
+  const owner = crypto.randomUUID();
+  const nowSec = Math.floor(Date.now()/1000);
+  // Atomic conditional upsert: overlapping Cron/manual invocations cannot share
+  // a training cursor or apply the same online-learning batch twice.
+  const acquired = await env.DB.prepare(`INSERT INTO cloud_job_leases
+    (location_id,owner,lease_until_sec,generation) VALUES(?,?,?,1)
+    ON CONFLICT(location_id) DO UPDATE SET owner=excluded.owner,
+      lease_until_sec=excluded.lease_until_sec,generation=cloud_job_leases.generation+1
+    WHERE cloud_job_leases.lease_until_sec < ?`)
+    .bind(locationId,owner,nowSec+55,nowSec).run();
+  if (Number(acquired.meta?.changes || 0) !== 1) return;
+  try {
+    await processTrainingStepLocked(env,locationId);
+  } finally {
+    // Ownership check ensures an expired earlier lease cannot release a newer one.
+    await env.DB.prepare(`UPDATE cloud_job_leases SET lease_until_sec=0
+      WHERE location_id=? AND owner=?`).bind(locationId,owner).run();
+  }
+}
+
 /** Apply new completed observations to the current cloud model without refitting history. */
 async function applyOnlineLearning(env: Env, locationId: string, nowSec: number, maxObservations = 3): Promise<number> {
   const stored = await loadModel(env,locationId);
