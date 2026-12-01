@@ -78,7 +78,11 @@ data class SyncResult(
     val timezoneId: String, val modelReady: Boolean, val resolvedAddress: String, val locationCount: Int,
     val sharedTrainingExamples: Int, val initialHistoryComplete: Boolean, val initialImportCompletedNow: Boolean,
     val importedFromDate: String, val importedToDate: String, val locationProfile: LocationProfile,
-    val recentUpdateWarning: String? = null
+    val recentUpdateWarning: String? = null,
+    val sixMonthCheckedHours: Int = 0,
+    val sixMonthMissingHoursBefore: Int = 0,
+    val sixMonthRecoveredHours: Int = 0,
+    val sixMonthMissingHoursAfter: Int = 0
 )
 
 object SyncRepository {
@@ -479,6 +483,111 @@ object SyncRepository {
         }
     }
 
+    private data class SixMonthRepairResult(
+        val checkedHours: Int,
+        val missingBefore: Int,
+        val recoveredHours: Int,
+        val missingAfter: Int
+    )
+
+    /**
+     * Audit the complete six-month hourly timeline for this location. The database is the
+     * source of truth: only absent timestamps are imported, and existing rows are never replaced.
+     * The archive request is made only when the timestamp audit finds a gap.
+     */
+    @Throws(Exception::class)
+    private fun reconcileSixMonthHistoricalGaps(
+        context: Context,
+        locationKey: String,
+        profile: LocationProfile,
+        onProgress: (ArchiveDownloadProgress) -> Unit = {}
+    ): SixMonthRepairResult {
+        val app = context.applicationContext
+        val zone = ZoneId.of(profile.timezoneId)
+        val utcYesterday = LocalDate.now(ZoneId.of("UTC")).minusDays(1)
+        val endDate = minOf(LocalDate.now(zone).minusDays(1), utcYesterday)
+        val startDate = LocalDate.now(zone).minusMonths(6)
+        if (endDate.isBefore(startDate)) {
+            return SixMonthRepairResult(0, 0, 0, 0)
+        }
+
+        val startSec = startDate.atStartOfDay(zone).toEpochSecond()
+        val endExclusiveSec = endDate.plusDays(1).atStartOfDay(zone).toEpochSecond()
+        val expectedTimestamps = LinkedHashSet<Long>()
+        var timestamp = startSec
+        while (timestamp < endExclusiveSec) {
+            expectedTimestamps += timestamp
+            timestamp += 3_600L
+        }
+
+        val db = TemperatureDatabase(app)
+        try {
+            val existing = db.getOpenMeteoTimestamps(locationKey, startSec, endExclusiveSec)
+            val missing = expectedTimestamps.filterNot { it in existing }.toHashSet()
+            if (missing.isEmpty()) {
+                return SixMonthRepairResult(expectedTimestamps.size, 0, 0, 0)
+            }
+
+            val archiveDirectory = File(
+                app.filesDir,
+                "historical-datasets/" + locationKey.replace(Regex("[^A-Za-z0-9_-]"), "_")
+            )
+            if (!archiveDirectory.exists() && !archiveDirectory.mkdirs()) {
+                throw java.io.IOException("Could not create the six-month recovery folder.")
+            }
+            val archiveFile = File(archiveDirectory, "six_month_integrity_repair.csv")
+            OpenMeteoClient.downloadHourlyArchiveToFile(
+                profile.latitude,
+                profile.longitude,
+                profile.timezoneId,
+                profile.elevationM,
+                startDate,
+                endDate,
+                archiveFile
+            ) { transfer ->
+                onProgress(
+                    ArchiveDownloadProgress(
+                        ArchiveProgressStage.DOWNLOADING,
+                        transfer.bytesTransferred,
+                        transfer.totalBytes
+                    )
+                )
+            }
+
+            var recovered = 0
+            OpenMeteoClient.importHourlyArchiveFile(
+                archiveFile,
+                onBatch = { batch ->
+                    val corrections = batch.filter { it.timestampSec in missing }
+                    if (corrections.isNotEmpty()) {
+                        recovered += db.insertReadingsIfAbsent(locationKey, corrections)
+                    }
+                },
+                onProgress = { transfer ->
+                    onProgress(
+                        ArchiveDownloadProgress(
+                            ArchiveProgressStage.IMPORTING,
+                            transfer.bytesTransferred,
+                            transfer.totalBytes
+                        )
+                    )
+                }
+            )
+            archiveFile.delete()
+
+            val verified = db.getOpenMeteoTimestamps(locationKey, startSec, endExclusiveSec)
+            val remaining = expectedTimestamps.count { it !in verified }
+            return SixMonthRepairResult(
+                checkedHours = expectedTimestamps.size,
+                missingBefore = missing.size,
+                recoveredHours = recovered,
+                missingAfter = remaining
+            )
+        } finally {
+            db.close()
+        }
+    }
+
     /** Train from the already-downloaded local archive, without making any network requests. */
     @Throws(Exception::class)
     fun pretrainHistoricalDataset(
@@ -546,11 +655,21 @@ object SyncRepository {
         location: String,
         selectedProfile: LocationProfile? = null,
         onArchiveProgress: (ArchiveDownloadProgress) -> Unit = {},
-        onTrainingProgress: (TrainingProgress) -> Unit = {}
+        onTrainingProgress: (TrainingProgress) -> Unit = {},
+        auditSixMonthHistory: Boolean = false
     ): SyncResult {
         // The complete historical archive remains cached locally for the UI and recovery.
         // It is transferred to D1 once, in resumable pages, so Cloudflare owns all training.
         val downloaded = downloadHistoricalDataset(context, location, selectedProfile, onArchiveProgress)
+        val sixMonthRepair = if (auditSixMonthHistory) {
+            onTrainingProgress(TrainingProgress(2, "Auditing six months of hourly timestamps…"))
+            reconcileSixMonthHistoricalGaps(
+                context = context,
+                locationKey = downloaded.locationKey,
+                profile = downloaded.locationProfile,
+                onProgress = onArchiveProgress
+            )
+        } else null
         val database = TemperatureDatabase(context)
         try {
             onTrainingProgress(TrainingProgress(3, "Connecting to the TempLearn cloud engine…"))
@@ -581,7 +700,7 @@ object SyncRepository {
 
             return SyncResult(
                 locationKey = downloaded.locationKey,
-                fetchedHours = downloaded.fetchedHours + cloud.newlyImportedHours,
+                fetchedHours = downloaded.fetchedHours + (sixMonthRepair?.recoveredHours ?: 0) + cloud.newlyImportedHours,
                 savedReadings = database.getSavedCount(downloaded.locationKey),
                 trainingExamples = cloud.trainingExamples,
                 timezoneId = downloaded.locationProfile.timezoneId,
@@ -594,7 +713,11 @@ object SyncRepository {
                 importedFromDate = downloaded.importedFromDate,
                 importedToDate = endDate,
                 locationProfile = downloaded.locationProfile,
-                recentUpdateWarning = null
+                recentUpdateWarning = null,
+                sixMonthCheckedHours = sixMonthRepair?.checkedHours ?: 0,
+                sixMonthMissingHoursBefore = sixMonthRepair?.missingBefore ?: 0,
+                sixMonthRecoveredHours = sixMonthRepair?.recoveredHours ?: 0,
+                sixMonthMissingHoursAfter = sixMonthRepair?.missingAfter ?: 0
             )
         } finally {
             database.close()
