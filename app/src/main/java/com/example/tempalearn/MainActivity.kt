@@ -765,13 +765,15 @@ class MainActivity : Activity() {
         val locationKey = AppPreferences.activeLocationKey(prefs, location)
         val initialImportNeeded = !prefs.getBoolean(AppPreferences.historyCompleteKey(locationKey), false)
         statusText.text = if (initialImportNeeded) {
-            "Downloading the complete Open-Meteo historical archive, importing it, and training from it before the recent hourly refresh…"
+            "Downloading the complete Open-Meteo historical archive and preparing the model…"
+        } else if (manual) {
+            "Auditing six months of hourly timestamps, repairing missing archive hours, and syncing the cloud model…"
         } else {
-            "Refreshing recent Open-Meteo hours and updating the local model…"
+            "Refreshing weather data and updating the cloud model…"
         }
         executor.execute {
             try {
-                val result = SyncRepository.sync(this, location)
+                val result = SyncRepository.sync(this, location, auditSixMonthHistory = manual)
                 runOnUiThread {
                     syncInProgress = false
                     syncButton.isEnabled = true
@@ -792,7 +794,10 @@ class MainActivity : Activity() {
                     val refreshWarning = result.recentUpdateWarning?.let {
                         " Yesterday-and-today refresh failed; historical learning is retained and the app will retry: $it"
                     }.orEmpty()
-                    statusText.text = "${result.resolvedAddress} ($geoText): $importText · ${result.fetchedHours} new hourly rows (overlapping timestamps skipped) · ${result.trainingExamples} local training examples · ${result.savedReadings} stored hourly records.$refreshWarning"
+                    val integrityText = if (result.sixMonthCheckedHours > 0) {
+                        " · six-month audit: ${result.sixMonthCheckedHours} hours checked, ${result.sixMonthRecoveredHours} restored, ${result.sixMonthMissingHoursAfter} gaps remaining"
+                    } else ""
+                    statusText.text = "${result.resolvedAddress} ($geoText): $importText · ${result.fetchedHours} new hourly rows (overlapping timestamps skipped)$integrityText · ${result.trainingExamples} cloud training examples · ${result.savedReadings} stored hourly records.$refreshWarning"
                     if (result.recentUpdateWarning == null) {
                         NotificationHelper.showSyncSuccess(this, result, source = if (manual) "manual" else "automatic")
                     }
