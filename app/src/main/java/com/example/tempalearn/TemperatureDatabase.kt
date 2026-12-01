@@ -567,6 +567,26 @@ class TemperatureDatabase(context: Context) : SQLiteOpenHelper(
         }
     }
 
+    /** Exact timestamps for canonical training observations in a half-open time range. */
+    fun getOpenMeteoTimestamps(locationKey: String, startTimestampSec: Long, endExclusiveTimestampSec: Long): Set<Long> {
+        val result = LinkedHashSet<Long>()
+        readableDatabase.rawQuery(
+            """SELECT timestamp_sec FROM readings
+                WHERE location_key=? AND temperature_source=?
+                  AND timestamp_sec>=? AND timestamp_sec<?
+                ORDER BY timestamp_sec ASC""".trimIndent(),
+            arrayOf(
+                locationKey,
+                OpenMeteoClient.SOURCE,
+                startTimestampSec.toString(),
+                endExclusiveTimestampSec.toString()
+            )
+        ).use { cursor ->
+            while (cursor.moveToNext()) result += cursor.getLong(0)
+        }
+        return result
+    }
+
     fun getLatestReadings(locationKey: String, limit: Int = 72): List<HourlyTemperature> {
         val safeLimit = limit.coerceIn(1, 720)
         val result = mutableListOf<HourlyTemperature>()
