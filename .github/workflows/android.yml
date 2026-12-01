@@ -3,7 +3,7 @@ name: Build TempLearn Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, templearn-openmeteo-v0.8.0, templearn-free-tier-incremental-cloud]
+    branches: [main, master, templearn-openmeteo-v0.8.0, templearn-free-tier-incremental-cloud, fix/cloud-model-null-validation]
   pull_request:
     branches: [main, master, templearn-openmeteo-v0.8.0]
 
@@ -29,7 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          find . -type d -name __pycache__ -prune -exec rm -rf {} +
+          find . -type d -name __pycache__ -prune -exec rm -rf {} 
           zip -qr "$RUNNER_TEMP/TempLearn-source.zip" . \
             -x '.git/*' '**/.gradle/*' '**/build/*' 'app/build/*' '.idea/*' '**/__pycache__/*' '**/*.pyc'
 
@@ -79,7 +79,6 @@ jobs:
           printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/templearn-release.jks"
           test -s "$RUNNER_TEMP/templearn-release.jks"
           chmod 600 "$RUNNER_TEMP/templearn-release.jks"
-          # Fail early if the alias secret does not exist in the supplied keystore.
           keytool -list \
             -keystore "$RUNNER_TEMP/templearn-release.jks" \
             -storepass "$ANDROID_KEYSTORE_PASSWORD" \
