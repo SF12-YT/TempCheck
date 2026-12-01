@@ -810,14 +810,23 @@ class TemperatureDatabase(context: Context) : SQLiteOpenHelper(
     }
 
     fun saveModel(locationKey: String, model: LearnedWeatherModel) {
+        // SQLite stores non-finite REAL values such as NaN as NULL. Keep the legacy NOT NULL
+        // columns valid and mark validation metrics unavailable when no finite held-out score exists.
+        val hasValidationMetrics = model.validationExamples > 0 &&
+            model.validationMaeC.isFinite() && model.validationBiasC.isFinite()
+        val validationMaeC = if (hasValidationMetrics) model.validationMaeC else 0.0
+        val validationBiasC = if (hasValidationMetrics) model.validationBiasC else 0.0
+        val validationExamples = if (hasValidationMetrics) model.validationExamples else 0
+
         val values = ContentValues().apply {
             put("location_key", locationKey)
             put("weights", model.weights.joinToString(",") { it.toString() })
             put("training_examples", model.trainingExamples)
             // Column retained for backwards-compatible upgrades; it now stores held-out validation MAE.
-            put("fit_mae_c", model.validationMaeC)
-            put("validation_bias_c", model.validationBiasC)
-            put("validation_examples", model.validationExamples)
+            // A zero validation-example count marks the stored 0.0 placeholder as unavailable.
+            put("fit_mae_c", validationMaeC)
+            put("validation_bias_c", validationBiasC)
+            put("validation_examples", validationExamples)
             put("trained_at_sec", model.trainedAtSec)
             put("training_start_sec", model.trainingStartSec)
             put("training_end_sec", model.trainingEndSec)
