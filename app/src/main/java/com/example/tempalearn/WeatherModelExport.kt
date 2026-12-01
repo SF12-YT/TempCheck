@@ -111,8 +111,8 @@ object WeatherModelExport {
             .put("examples", model.trainingExamples)
             .put("validation_examples", model.validationExamples)
             .put("validation_method", "chronological_holdout_last_20_percent_per_location")
-            .put("validation_mae_c", finiteJsonNumber(model.validationMaeC))
-            .put("validation_bias_c", finiteJsonNumber(model.validationBiasC))
+            .put("validation_mae_c", validationMetricJsonNumber(model.validationMaeC, model.validationExamples))
+            .put("validation_bias_c", validationMetricJsonNumber(model.validationBiasC, model.validationExamples))
             .put("trained_at_unix_seconds", model.trainedAtSec)
             .put("training_start_unix_seconds", model.trainingStartSec)
             .put("training_end_unix_seconds", model.trainingEndSec)
@@ -150,8 +150,8 @@ object WeatherModelExport {
             .put("training", training)
             .put("evaluation", JSONObject()
                 .put("metric", "mean_absolute_error")
-                .put("validation_mae_c", finiteJsonNumber(model.validationMaeC))
-                .put("validation_bias_c", finiteJsonNumber(model.validationBiasC))
+                .put("validation_mae_c", validationMetricJsonNumber(model.validationMaeC, model.validationExamples))
+                .put("validation_bias_c", validationMetricJsonNumber(model.validationBiasC, model.validationExamples))
                 .put("validation_examples", model.validationExamples)
                 .put("interpretation", "Chronological held-out estimate; not a guarantee of future forecast performance."))
             .put("output_transform", JSONObject()
@@ -274,8 +274,8 @@ Experimental short-horizon temperature estimation and algorithm research. It is 
 
 ## Evaluation
 
-- Chronological held-out MAE: ${finiteText(model.validationMaeC)} °C
-- Held-out signed bias: ${finiteText(model.validationBiasC)} °C
+- Chronological held-out MAE: ${validationMetricText(model.validationMaeC, model.validationExamples)} °C
+- Held-out signed bias: ${validationMetricText(model.validationBiasC, model.validationExamples)} °C
 - Held-out examples: ${model.validationExamples}
 
 ## Inputs
@@ -350,6 +350,10 @@ Missing weather fields may be omitted. Do not substitute non-Open-Meteo Best Mat
     }
 
     private fun finiteJsonNumber(value: Double): Any = if (value.isFinite()) value else JSONObject.NULL
+    private fun validationMetricJsonNumber(value: Double, examples: Int): Any =
+        if (examples > 0 && value.isFinite()) value else JSONObject.NULL
+    private fun validationMetricText(value: Double, examples: Int): String =
+        if (examples > 0 && value.isFinite()) "%.3f".format(java.util.Locale.ROOT, value) else "not available"
     private fun finiteText(value: Double): String = if (value.isFinite()) "%.3f".format(java.util.Locale.ROOT, value) else "not available"
     private fun formatUnix(seconds: Long): String = if (seconds <= 0L) "unknown" else java.time.Instant.ofEpochSecond(seconds).toString()
 }
