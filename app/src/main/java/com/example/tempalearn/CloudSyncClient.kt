@@ -275,12 +275,19 @@ object CloudSyncClient {
         if (weightsJson.length() != WeatherLearner.WEIGHT_COUNT) return null
         val weights = (0 until weightsJson.length()).map { weightsJson.optDouble(it, Double.NaN) }
         if (weights.any { !it.isFinite() }) return null
+
+        val reportedMaeC = nullableDouble(json, "validationMaeC")
+        val reportedBiasC = nullableDouble(json, "validationBiasC")
+        val reportedValidationExamples = json.optInt("validationExamples", 0).coerceAtLeast(0)
+        val hasValidationMetrics = reportedValidationExamples > 0 &&
+            reportedMaeC?.isFinite() == true && reportedBiasC?.isFinite() == true
+
         return LearnedWeatherModel(
             weights = weights,
             trainingExamples = json.optInt("trainingExamples", 0),
-            validationMaeC = nullableDouble(json, "validationMaeC") ?: Double.NaN,
-            validationBiasC = nullableDouble(json, "validationBiasC") ?: Double.NaN,
-            validationExamples = json.optInt("validationExamples", 0),
+            validationMaeC = if (hasValidationMetrics) reportedMaeC ?: 0.0 else 0.0,
+            validationBiasC = if (hasValidationMetrics) reportedBiasC ?: 0.0 else 0.0,
+            validationExamples = if (hasValidationMetrics) reportedValidationExamples else 0,
             trainedAtSec = json.optLong("trainedAtSec", 0L),
             trainingStartSec = json.optLong("trainingStartSec", 0L),
             trainingEndSec = json.optLong("trainingEndSec", 0L),
