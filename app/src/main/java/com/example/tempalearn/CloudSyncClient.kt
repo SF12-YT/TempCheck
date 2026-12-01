@@ -196,7 +196,7 @@ object CloudSyncClient {
 
         onProgress(TrainingProgress(100, "Cloud forecasting and learning are active."))
         return CloudSyncResult(
-            newlyImportedHours = syncResponse.optInt("newly_imported_96h_rows", 0),
+            newlyImportedHours = syncResponse.optInt("recovered_archive_rows", 0) + syncResponse.optInt("newly_imported_96h_rows", 0),
             trainingExamples = trainingExamples,
             sharedTrainingExamples = sharedExamples,
             modelReady = modelReady,
