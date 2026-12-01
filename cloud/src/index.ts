@@ -477,18 +477,10 @@ async function recoverOlderGap(
     recovery = {cursor_sec:initialCursor};
   }
   let cursorSec = Number(recovery.cursor_sec || 0);
-  // The normal 96-hour feed may already have filled the next boundary hour
-  // since the previous recovery run. Skip over that known-good overlap instead
-  // of repeatedly requesting it from the archive endpoint.
-  const knownThrough = await env.DB.prepare(`SELECT MAX(timestamp_sec) AS latest
-    FROM cloud_observations WHERE location_id=? AND timestamp_sec<=?`)
-    .bind(locationId,cutoffSec).first<DbRow>();
-  const knownTimestamp = Number(knownThrough?.latest || 0);
-  if (knownTimestamp > cursorSec) {
-    cursorSec = knownTimestamp;
-    await env.DB.prepare("UPDATE cloud_recovery_state SET cursor_sec=?,updated_at=? WHERE location_id=?")
-      .bind(cursorSec,new Date().toISOString(),locationId).run();
-  }
+  // Do not jump the recovery cursor to MAX(timestamp_sec) from the live 96-hour
+  // feed. That feed can contain newer hours after a multi-week outage, while the
+  // intervening dates are still absent. The archive cursor must advance sequentially
+  // in bounded windows so every missing interval is requested.
   if (!cursorSec || cursorSec >= cutoffSec) {
     return {inserted:0,fromSec:cursorSec,toSec:cursorSec,complete:true};
   }
